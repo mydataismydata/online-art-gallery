@@ -9,9 +9,13 @@
    the rest of the storey after — by a Web Worker (bakeworker.js), which
    builds each room's architecture and bakes its light off the main thread;
    here the result only becomes buffers, materials and meshes, and the room
-   is photographed from its middle into a reflection probe. Paintings'
-   pictures are loaded only for rooms near the visitor and let go again
+   is photographed from its middle into a reflection probe. Only the rooms
+   that can be seen are drawn: the visitor's own, and through its doors the
+   next and the next, as far as the doorways line up. Paintings' pictures are
+   loaded only for rooms near the visitor or in sight, and let go again
    further off, so a long museum costs a phone no more than a short one.
+   Every picture of the walk is drawn twice over: once from under the floor,
+   small and plain, for the boards to shine with, and then for the page.
 
    The API app.js uses:
      createWalk(host, {touch})       → walk
@@ -25,13 +29,14 @@
      walk.resize(), walk.dispose() */
 
 import * as THREE from "../vendor/three/three.module.min.js";
-import { makeTextures, exitSignTexture, placardTexture, markerTexture, neutralEnvironment, FLOOR_TILE } from "./textures.js";
-import { makeProbe, setProbeEnv, roomMaterials, canvasMaterial, placardMaterial } from "./materials.js";
+import { makeTextures, layGrain, exitSignTexture, placardTexture, markerTexture, frameTexture, neutralEnvironment, FRAME_PNG } from "./textures.js";
+import { SCREEN, PLASTER_RGB, hexToLinear, finish, floorKit, makeProbe, setProbeEnv, setDownlights, roomMaterials, canvasMaterial, placardMaterial } from "./materials.js";
 import { geometryFrom } from "./geo.js";
 
 const EYE = 158;
 const FOV = 58;              // vertical field of view at zoom 1, degrees
-const LBL_W = 22, LBL_H = 14;
+const LBL_W = 22, LBL_H = 14, LBL_T = 0.5;     // a placard, cm
+const FLOORS = 1;            // the layer the mirror under the floor doesn't draw
 
 export function createWalk(host, opts) {
   const touch = !!(opts && opts.touch);
@@ -39,18 +44,22 @@ export function createWalk(host, opts) {
     antialias: true, powerPreference: "high-performance", alpha: false,
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, touch ? 1.5 : 2));
-  renderer.outputColorSpace = THREE.SRGBColorSpace;
-  renderer.toneMapping = THREE.NeutralToneMapping;
-  renderer.toneMappingExposure = 1.0;
+  // the materials finish the picture themselves (materials.js)
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  renderer.toneMapping = THREE.NoToneMapping;
   renderer.domElement.className = "mu-gl";
   host.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x0d0b08);
+  // behind everything, the tone of a wall: a doorway with nothing to show yet
+  // is a pale one, never a black hole
+  scene.background = new THREE.Color().setRGB(0.7, 0.67, 0.62);
   const camera = new THREE.PerspectiveCamera(FOV, 1, 4, 30000);
   camera.rotation.order = "YXZ";
+  camera.layers.enable(FLOORS);
 
   const tex = makeTextures(renderer, touch);
+  const kit = floorKit(tex, touch);
   const neutral = neutralEnvironment(renderer);
   const pmrem = new THREE.PMREMGenerator(renderer);
   const loader = new THREE.TextureLoader();
@@ -74,29 +83,105 @@ export function createWalk(host, opts) {
     requestRender();
   });
   ["/static/img/frame1.webp", "/static/img/frame2.webp"].forEach((url, k) => loadShared(url, (t) => {
-    frameTex[k] = t;
-    frameMats.forEach((m) => { if (m.userData.frame === k) m.map = t; });
+    frameTex[k] = frameTexture(t.image, FRAME_PNG[k]);
+    t.dispose();
+    frameMats.forEach((m) => { if (m.userData.frame === k) m.map = frameTex[k]; });
   }));
-  const frontDoorMat = new THREE.MeshBasicMaterial({ color: 0xb4b0aa });
+  // the grain of the oak: the walk opens once it has come, or has had its
+  // chance, so that a floor never changes under the visitor's feet
+  let grain = false;
+  const grained = () => { if (!grain && !disposed) { grain = true; applyView(); } };
+  loader.load("/static/img/oak.webp", (t) => {
+    if (!disposed) {
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.generateMipmaps = false;
+      t.minFilter = THREE.LinearFilter;
+      layGrain(renderer, tex, t);
+      grained();
+      requestRender();
+    }
+    t.dispose();
+  }, undefined, grained);
+  setTimeout(grained, 4000);
+  const frontDoorMat = finish(new THREE.MeshBasicMaterial({ color: 0xb4b0aa }));
   loadShared("/static/img/entry-door.jpg", (t) => { frontDoorMat.map = t; frontDoorMat.needsUpdate = true; });
   const pickMat = new THREE.MeshBasicMaterial({ visible: false });
-  const exitMat = new THREE.MeshBasicMaterial({ map: exitSignTexture(0), color: new THREE.Color(1.6, 1.6, 1.6) });
-  const markerMat = new THREE.MeshBasicMaterial({ map: markerTexture(), transparent: true, depthWrite: false,
-                                                  toneMapped: false, opacity: 0.85 });
+  const stubMat = finish(new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.BackSide }));
+  const exitMat = finish(new THREE.MeshBasicMaterial({ map: exitSignTexture(0), color: new THREE.Color(1.6, 1.6, 1.6) }));
+  const markerMat = finish(new THREE.MeshBasicMaterial({ map: markerTexture(), transparent: true, depthWrite: false,
+                                                         opacity: 0.85 }), true);
 
   let plan = null;
   const rooms = [];
   const markers = [];
   let view = { floor: 0, ri: 0 };
   let pre = null;
-  const RANGE = touch ? 1 : 3;           // rooms either side drawn
-  const RESIDENT = RANGE + 1;            // rooms either side whose pictures stay loaded
+  const RANGE = touch ? 2 : 4;           // rooms either side kept ready: pictures loaded, probes taken
+  let unsettled = true;                  // the visitor has moved on: what's kept ready needs another look
   let readyFns = [];
+
+  /* ---------------------------------------------------------- the mirror
+
+     What the floor reflects: the room seen from under the boards, as far
+     below them as the eye is above, by a camera that looks up as much as the
+     visitor looks down. It sees a little wider than the page does, and
+     nothing that lies under the floor. Kept as plain light, with its blurred
+     copies, for the floor's shader to read (materials.js). */
+  const mirrorCam = new THREE.PerspectiveCamera();
+  mirrorCam.rotation.order = "YXZ";
+  const mirrorRT = new THREE.WebGLRenderTarget(4, 4, {
+    type: THREE.HalfFloatType, generateMipmaps: true,
+    minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter,
+  });
+  kit.uniforms.uMirror.value = mirrorRT.texture;
+  const MIRROR_WIDER = 1.14, MIRROR_SCALE = touch ? 0.36 : 0.5;
+  const TO_UV = new THREE.Matrix4().set(0.5, 0, 0, 0.5, 0, 0.5, 0, 0.5, 0, 0, 0.5, 0.5, 0, 0, 0, 1);     // -1 … 1 → 0 … 1
+  const ground = new THREE.Plane(), clip = new THREE.Vector4(), corner = new THREE.Vector4();
+  // past the foot of a wall it sees nothing; that has the skirting's colour,
+  // so where floor and wall meet no light seeps in between
+  const UNDER = new THREE.Color().setRGB(0.18, 0.09, 0.04);
+  function drawMirror() {
+    const size = kit.uniforms.uMirrorSize.value, h = camera.position.y;
+    // from the stairs down, the eye is at the floor or under it
+    if (h < 30) { size.w = 0; return; }
+    const cam = mirrorCam, half = Math.tan(camera.fov * Math.PI / 360) * MIRROR_WIDER;
+    cam.fov = Math.atan(half) * 360 / Math.PI;
+    cam.aspect = camera.aspect;
+    cam.near = camera.near;
+    cam.far = camera.far;
+    cam.updateProjectionMatrix();
+    cam.position.set(camera.position.x, -h, camera.position.z);
+    cam.rotation.set(-camera.rotation.x, camera.rotation.y, 0);
+    cam.updateMatrixWorld(true);
+    kit.uniforms.uMirrorAt.value.multiplyMatrices(TO_UV, cam.projectionMatrix).multiply(cam.matrixWorldInverse);
+    // its near plane laid along the floor, so a stair's hall below stays out
+    ground.normal.set(0, 1, 0);
+    ground.constant = 0.2;
+    ground.applyMatrix4(cam.matrixWorldInverse);
+    clip.set(ground.normal.x, ground.normal.y, ground.normal.z, ground.constant);
+    const e = cam.projectionMatrix.elements;
+    corner.set((Math.sign(clip.x) + e[8]) / e[0], (Math.sign(clip.y) + e[9]) / e[5], -1, (1 + e[10]) / e[14]);
+    clip.multiplyScalar(2 / clip.dot(corner));
+    e[2] = clip.x; e[6] = clip.y; e[10] = clip.z + 1; e[14] = clip.w;
+    cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+    size.set(mirrorRT.width, mirrorRT.height, 2 * half / mirrorRT.height, 1);
+    const behind = scene.background;
+    scene.background = UNDER;
+    SCREEN.value = 0;
+    renderer.setRenderTarget(mirrorRT);
+    renderer.render(scene, cam);
+    renderer.setRenderTarget(null);
+    SCREEN.value = 1;
+    scene.background = behind;
+  }
 
   /* -------------------------------------------------------------- render */
   function render() {
     if (disposed) return;
     rafPending = 0;
+    look(camera.position);
+    if (unsettled) settle();
+    drawMirror();
     renderer.render(scene, camera);
   }
   function requestRender() {
@@ -110,6 +195,8 @@ export function createWalk(host, opts) {
     renderer.domElement.style.height = h + "px";
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
+    const k = renderer.getPixelRatio() * MIRROR_SCALE;
+    mirrorRT.setSize(Math.max(4, Math.round(w * k)), Math.max(4, Math.round(h * k)));
     requestRender();
   }
 
@@ -128,8 +215,11 @@ export function createWalk(host, opts) {
     plan = p;
     rooms.length = 0;
     p.rooms.forEach((r, i) => {
-      rooms.push({ i, desc: r, built: false, pending: false, group: null, probe: null, arts: [],
-                   halls: [], resident: false, needProbe: false, probedWith: 0, lamps: [] });
+      const rm = { i, desc: r, built: false, pending: false, group: null, probe: null, arts: [],
+                   halls: [], resident: false, needProbe: false, probedWith: 0, lamps: [],
+                   seen: false, ways: { exit: doorway(r, "exit"), entry: doorway(r, "entry") }, stub: standIn(r) };
+      rooms.push(rm);
+      scene.add(rm.stub);
       r.arts = [];
     });
     // works go to their rooms
@@ -154,6 +244,7 @@ export function createWalk(host, opts) {
       m.userData.pick = { kind: "target", to: t.to };
       m.userData.ri = t.ri;
       m.renderOrder = 2;
+      m.layers.set(FLOORS);
       m.visible = false;
       scene.add(m);
       markers.push(m);
@@ -200,7 +291,7 @@ export function createWalk(host, opts) {
   function request(rm) {
     rm.pending = true;
     busy = rm;
-    const msg = { room: rm.desc, opts: { floorTile: FLOOR_TILE, texel: touch ? 6 : 5 }, stair: plan.stair };
+    const msg = { room: rm.desc, opts: { texel: touch ? 5 : 3, fine: !touch }, stair: plan.stair };
     if (worker) {
       const id = ++jobId;
       jobs.set(id, rm);
@@ -242,7 +333,7 @@ export function createWalk(host, opts) {
     // no probe retakes while a climb is under way: each would be a hitch
     if (pre) return;
     const stale = rooms.find((r) => r.built && (r.needProbe || r.probedWith < neighboursBuilt(r)) &&
-      r.desc.floor === view.floor && Math.abs(r.i - view.ri) <= RANGE + 1);
+      r.desc.floor === view.floor && Math.abs(r.i - view.ri) <= RANGE);
     if (stale) {
       capture(stale);
       requestRender();
@@ -255,25 +346,36 @@ export function createWalk(host, opts) {
     return (r.desc.floor === view.floor ? 0 : 1000) + Math.abs(r.i - view.ri);
   }
 
-  /* A light map from the baker's half floats, read through uv1. */
-  function lightMapTexture(lm) {
-    const t = new THREE.DataTexture(lm.half, lm.W, lm.H, THREE.RGBAFormat, THREE.HalfFloatType);
-    t.magFilter = THREE.LinearFilter;
-    t.minFilter = THREE.LinearFilter;
-    t.generateMipmaps = false;
-    t.channel = 1;
-    t.needsUpdate = true;
-    return t;
+  /* The baker's light map and its lean, read through uv1. */
+  function lightMaps(lm) {
+    const texture = (data, format, type) => {
+      const t = new THREE.DataTexture(data, lm.W, lm.H, format, type);
+      t.magFilter = THREE.LinearFilter;
+      t.minFilter = THREE.LinearFilter;
+      t.generateMipmaps = false;
+      t.channel = 1;
+      t.needsUpdate = true;
+      return t;
+    };
+    return { light: texture(lm.light, THREE.RGBFormat, THREE.UnsignedInt5999Type),
+             lean: texture(lm.lean, THREE.RGFormat, THREE.UnsignedByteType) };
   }
 
-  /* Meshes for a baked piece: surfaces per material, borrowed-light trim,
-     probe-lit fittings, the invisible faces taps land on. */
+  /* Meshes for a baked piece: surfaces per material, probe-lit fittings, the
+     invisible faces taps land on. */
   function addMeshes(group, piece, M) {
     Object.keys(piece.baked).forEach((k) => {
-      if (M[k]) group.add(new THREE.Mesh(geometryFrom(piece.baked[k]), M[k]));
+      if (!M[k]) return;
+      const mesh = new THREE.Mesh(geometryFrom(piece.baked[k]), M[k]);
+      if (k === "floor") mesh.layers.set(FLOORS);
+      group.add(mesh);
     });
     Object.keys(piece.plain).forEach((k) => {
-      if (M[k]) group.add(new THREE.Mesh(geometryFrom(piece.plain[k]), M[k]));
+      if (!M[k]) return;
+      const mesh = new THREE.Mesh(geometryFrom(piece.plain[k]), M[k]);
+      if (k === "shade") mesh.layers.set(FLOORS);
+      if (k === "farRoom") group.userData.far = mesh;
+      group.add(mesh);
     });
     piece.picks.forEach((pk) => {
       const mesh = new THREE.Mesh(geometryFrom(pk.g), pickMat);
@@ -293,26 +395,27 @@ export function createWalk(host, opts) {
 
   /* A room's baked arrays become a lit room in the scene. */
   function assemble(rm, piece) {
-    const lm = lightMapTexture(piece.lm);
+    const lm = lightMaps(piece.lm);
     const probe = makeProbe(neutral);
+    setDownlights(probe, piece.downs);
     const b = piece.box;
     probe.uMin.value.set(b.x0, 0, b.z0);
     probe.uMax.value.set(b.x1, b.top, b.z1);
     probe.uPos.value.set((b.x0 + b.x1) / 2, EYE, (b.z0 + b.z1) / 2);
-    const M = extras(roomMaterials(tex, lm, probe, piece.wallRGB, frameTex));
+    const M = extras(roomMaterials(tex, lm, probe, piece.colour, frameTex, kit, !touch));
     const group = new THREE.Group();
     group.name = "room" + rm.i;
     addMeshes(group, piece, M);
-    // stair halls behind their doors, each with its own light map; a hall
-    // shows only from its own room, or while it's being climbed
+    // the stair halls and passages behind its side doors, each with its own
+    // light map
     rm.halls = piece.halls.map((hp) => {
-      const hlm = lightMapTexture(hp.lm);
-      const HM = extras(roomMaterials(tex, hlm, probe, null, frameTex));
+      const hlm = lightMaps(hp.lm);
+      const HM = extras(roomMaterials(tex, hlm, probe, hp.colour, frameTex, kit, !touch));
       const hg = new THREE.Group();
       hg.name = "hall";
       addMeshes(hg, hp, HM);
       group.add(hg);
-      return { group: hg, door: hp.door, lm: hlm, box: hp.box };
+      return { group: hg, lm: hlm, box: hp.box, at: hp.at, into: hp.into, far: hg.userData.far };
     });
     // exit signs
     piece.signs.forEach((s) => {
@@ -328,7 +431,7 @@ export function createWalk(host, opts) {
     // the paintings: canvas under the room's light, the gilt frame, the placard
     piece.arts.forEach((pa) => {
       const art = pa.art;
-      const cmat = canvasMaterial(placeholder, lm, probe);
+      const cmat = canvasMaterial(placeholder, lm, probe, !touch);
       const canvas = new THREE.Mesh(geometryFrom(pa.canvas), cmat);
       canvas.userData.pick = { kind: "art", id: art.id };
       group.add(canvas);
@@ -336,26 +439,21 @@ export function createWalk(host, opts) {
       frame.userData.pick = { kind: "art", id: art.id };
       group.add(frame);
       const entry = { art, canvas, cmat, frame, label: null, loaded: false, hi: false, full: false };
-      if (art.label) {
-        const pl = new THREE.Group();
-        pl.add(new THREE.Mesh(new THREE.BoxGeometry(LBL_W, LBL_H, 0.4), M.placardBack));
-        pl.position.set(art.lx, art.ly, art.lz);
-        pl.rotation.y = Math.atan2(art.nx, art.nz);
-        group.add(pl);
-        entry.label = { group: pl, mat: null, mesh: null };
-      }
+      if (art.label) entry.label = { at: pa.label, mat: null, mesh: null };
       rm.arts.push(entry);
     });
     rm.group = group;
     rm.probe = probe;
     rm.lm = lm;
     rm.lamps = piece.lamps;
-    rm.extents = piece.extents || [];
     rm.built = true;
     rm.pending = false;
     rm.needProbe = true;
     group.visible = false;
     scene.add(group);
+    scene.remove(rm.stub);
+    rm.stub.geometry.dispose();
+    rm.stub = null;
     applyView();
   }
 
@@ -373,6 +471,21 @@ export function createWalk(host, opts) {
       requestRender();
     }, undefined, () => { if (hi) e.hi = false; else e.loaded = false; });
   }
+  /* A placard: a card LBL_T thick, its face printed and its edges plain, lit
+     by the piece of the wall's light map it covers (`at`: that piece's two
+     corners). */
+  function placardGeometry(at) {
+    const g = new THREE.BoxGeometry(LBL_W, LBL_H, LBL_T);
+    const p = g.attributes.position, n = g.attributes.normal, uv = g.attributes.uv;
+    const uv1 = new THREE.BufferAttribute(new Float32Array(p.count * 2), 2);
+    for (let k = 0; k < p.count; k++) {
+      const s = p.getX(k) / LBL_W + 0.5, t = p.getY(k) / LBL_H + 0.5;
+      uv1.setXY(k, at[0][0] + (at[1][0] - at[0][0]) * s, at[0][1] + (at[1][1] - at[0][1]) * t);
+      if (n.getZ(k) < 0.5) uv.setXY(k, 0.01, 0.01);
+    }
+    g.setAttribute("uv1", uv1);
+    return g;
+  }
   function makeResident(rm, on) {
     if (rm.resident === on) return;
     rm.resident = on;
@@ -380,10 +493,11 @@ export function createWalk(host, opts) {
       if (on) {
         if (!e.loaded) { e.loaded = true; loadArt(rm, e, e.art.src, false); }
         if (e.label && !e.label.mesh) {
-          const m = placardMaterial(placardTexture(e.art.label, LBL_W, LBL_H), rm.probe);
-          const mesh = new THREE.Mesh(new THREE.PlaneGeometry(LBL_W - 0.1, LBL_H - 0.1), m);
-          mesh.position.z = 0.21;
-          e.label.group.add(mesh);
+          const m = placardMaterial(placardTexture(e.art.label, LBL_W, LBL_H, touch ? 16 : 24), rm.lm, rm.probe, !touch);
+          const mesh = new THREE.Mesh(placardGeometry(e.label.at), m);
+          mesh.position.set(e.art.lx, e.art.ly, e.art.lz);
+          mesh.rotation.y = Math.atan2(e.art.nx, e.art.nz);
+          rm.group.add(mesh);
           e.label.mat = m;
           e.label.mesh = mesh;
         }
@@ -396,7 +510,8 @@ export function createWalk(host, opts) {
         e.hi = false;
         e.full = false;
         if (e.label && e.label.mesh) {
-          e.label.group.remove(e.label.mesh);
+          rm.group.remove(e.label.mesh);
+          rm.probe.mats.splice(rm.probe.mats.indexOf(e.label.mat), 1);
           e.label.mesh.geometry.dispose();
           e.label.mat.map.dispose();
           e.label.mat.dispose();
@@ -410,22 +525,23 @@ export function createWalk(host, opts) {
   const cubeRT = new THREE.WebGLCubeRenderTarget(touch ? 128 : 256, {
     type: THREE.HalfFloatType, generateMipmaps: true, minFilter: THREE.LinearMipmapLinearFilter });
   const cubeCam = new THREE.CubeCamera(4, 30000, cubeRT);
+  cubeCam.layers.enable(FLOORS);
   /* Each lamp's lens is a few centimetres across — too small for a probe to
      see — so while a probe is captured every lamp in view stands in as a
      bright ball. Gilt and varnish then carry the lamps' highlights where
      a visitor expects them. */
   const lampGeo = new THREE.SphereGeometry(9, 12, 8);
-  const lampMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(26, 24, 21.5) });
+  const lampMat = finish(new THREE.MeshBasicMaterial({ color: new THREE.Color(26, 24, 21.5) }));
   function neighboursBuilt(rm) {
     return rooms.filter((r) => r.built && r.desc.floor === rm.desc.floor && Math.abs(r.i - rm.i) <= 1).length;
   }
   function capture(rm) {
     if (!rm.built) return;
     const balls = new THREE.Group();
-    const vis = rooms.map((r) => r.group && r.group.visible);
+    const vis = rooms.map((r) => (r.group || r.stub).visible);
     rooms.forEach((r) => {
-      const near = r.built && r.desc.floor === rm.desc.floor && Math.abs(r.i - rm.i) <= 1;
-      if (r.group) r.group.visible = near;
+      const near = r.desc.floor === rm.desc.floor && Math.abs(r.i - rm.i) <= 1;
+      (r.group || r.stub).visible = near;
       if (near) r.lamps.forEach((p) => {
         const b = new THREE.Mesh(lampGeo, lampMat);
         b.position.set(p[0], p[1], p[2]);
@@ -435,13 +551,17 @@ export function createWalk(host, opts) {
     scene.add(balls);
     markers.forEach((m) => { m.userData.was = m.visible; m.visible = false; });
     cubeCam.position.copy(rm.probe.uPos.value);
+    farRooms(cubeCam.position);
+    SCREEN.value = 0;
+    kit.uniforms.uMirrorSize.value.w = 0;       // the mirror holds another view
     cubeCam.update(renderer, scene);
+    SCREEN.value = 1;
     scene.remove(balls);
     const rt = pmrem.fromCubemap(cubeRT.texture);
     if (rm.probeRT) rm.probeRT.dispose();
     rm.probeRT = rt;
     setProbeEnv(rm.probe, rt.texture);
-    rooms.forEach((r, k) => { if (r.group) r.group.visible = vis[k]; });
+    rooms.forEach((r, k) => { (r.group || r.stub).visible = vis[k]; });
     markers.forEach((m) => { m.visible = m.userData.was; });
     rm.needProbe = false;
     rm.probedWith = neighboursBuilt(rm);
@@ -453,53 +573,130 @@ export function createWalk(host, opts) {
     applyView();
     pump();
   }
-  /* The ground a room stands on: its own box, and once it's built, the
-     corridors running on beyond its walls. */
+  /* The ground a room stands on. */
   function footprint(r) {
     const d = r.desc;
-    return [{ x0: d.cx - d.W / 2, x1: d.cx + d.W / 2, z0: d.cz - d.D / 2, z1: d.cz + d.D / 2 }]
-      .concat(r.extents || []);
+    return { x0: d.cx - d.W / 2, x1: d.cx + d.W / 2, z0: d.cz - d.D / 2, z1: d.cz + d.D / 2 };
   }
   const overlaps = (a, b) =>
     Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0) > 10 && Math.min(a.z1, b.z1) - Math.max(a.z0, b.z0) > 10;
 
-  function applyView() {
-    // Nearest first, and a room is drawn only where nothing drawn already
-    // stands — the room you're in and its stair halls above all. A plan
-    // that couldn't keep two rooms apart then shows each where it belongs
-    // instead of both at once, one standing inside the other.
-    const taken = [];
-    const cur = rooms[view.ri];
-    if (cur) cur.halls.forEach((h) => { if (h.box) taken.push(h.box); });
-    rooms.slice().sort((a, b) => Math.abs(a.i - view.ri) - Math.abs(b.i - view.ri)).forEach((r) => {
-      let near = r.desc.floor === view.floor && Math.abs(r.i - view.ri) <= RANGE;
-      if (near) {
-        const fp = footprint(r);
-        if (r.i !== view.ri && fp.some((b) => taken.some((t) => overlaps(b, t)))) near = false;
-        else taken.push(...fp);
-      }
-      if (r.group) r.group.visible = near;
-      // a stair hall could reach into a neighbour's space: it shows only
-      // from its own room
-      r.halls.forEach((h) => { h.group.visible = r.i === view.ri; });
-      if (r.built) {
-        const resident = (r.desc.floor === view.floor && Math.abs(r.i - view.ri) <= RESIDENT) ||
-          (pre != null && r.desc.floor === pre.floor && Math.abs(r.i - pre.ri) <= 1);
-        makeResident(r, resident);
-        // a probe is a few megabytes of the GPU's memory: a room out of
-        // reach lets its go, and takes a fresh one when it's back
-        if (!resident && r.probeRT) {
-          setProbeEnv(r.probe, neutral);
-          r.probeRT.dispose();
-          r.probeRT = null;
-          r.needProbe = true;
+  /* A room's way on to the next ("exit") or back to the last ("entry"): the
+     middle of the doorway, the way out through it, and its two jambs. */
+  const WALLS = { n: [0, -1], s: [0, 1], e: [1, 0], w: [-1, 0] };
+  function doorway(r, kind) {
+    const d = r.doors.find((q) => q.kind === kind);
+    if (!d) return null;
+    const [ox, oz] = WALLS[d.wall], ax = -oz, az = ox, h = d.ow / 2 + 4;
+    const x = r.cx + ox * r.W / 2 + ax * (d.at || 0), z = r.cz + oz * r.D / 2 + az * (d.at || 0);
+    return { x, z, ox, oz, jambs: [[x - ax * h, z - az * h], [x + ax * h, z + az * h]] };
+  }
+  /* The rooms in sight from a point in the visitor's room, nearest first. They
+     stand in a chain, each a door from the next, so it's a matter of plan: a
+     doorway leaves a wedge of the view open, the one after it a wedge of that,
+     and where nothing is left the chain is out of sight. */
+  const SILL = 60;               // nearer a doorway than this, everything beyond it is open
+  const turn = (a, b) => a[0] * b[1] - a[1] * b[0];
+  function inSight(p) {
+    const seen = [];
+    [["exit", 1], ["entry", -1]].forEach(([kind, step]) => {
+      let l = null, r = null;    // the wedge still open; at first, all round
+      for (let i = view.ri; rooms[i + step] && rooms[i + step].desc.floor === view.floor; i += step) {
+        const d = rooms[i].ways[kind];
+        if (!d) break;
+        const off = (d.x - p.x) * d.ox + (d.z - p.z) * d.oz;
+        if (i !== view.ri || off > SILL) {
+          if (off <= 0) break;                    // that door is seen from behind, if at all
+          const [a, b] = d.jambs.map((q) => [q[0] - p.x, q[1] - p.z]);
+          if (!l || turn(l, a) > 0) l = a;
+          if (!r || turn(b, r) > 0) r = b;
+          if (turn(l, r) <= 0) break;
         }
+        seen.push([i + step, step]);
       }
     });
+    return seen.sort((a, b) => Math.abs(a[0] - view.ri) - Math.abs(b[0] - view.ri));
+  }
+  /* Shows what can be seen from p and hides the rest. A room is drawn only
+     where nothing nearer already stands, the room you're in and what's behind
+     its doors above all: a plan that couldn't keep two rooms apart then shows
+     each where it belongs instead of one inside the other. */
+  function look(p) {
+    const cur = rooms[view.ri];
+    if (!cur) return;
+    const taken = cur.halls.map((h) => h.box);
+    const list = [cur], ended = {};
+    taken.push(footprint(cur));
+    inSight(p).forEach(([i, step]) => {
+      const fp = footprint(rooms[i]);
+      if (ended[step] || taken.some((t) => overlaps(fp, t))) { ended[step] = true; return; }
+      taken.push(fp);
+      list.push(rooms[i]);
+    });
+    rooms.forEach((r) => {
+      r.seen = list.includes(r);
+      (r.group || r.stub).visible = r.seen;
+    });
+    // a neighbour's stair hall or passage, glimpsed through two doors, shows
+    // where it reaches into nobody else's space
+    list.forEach((r) => {
+      r.halls.forEach((h) => {
+        h.group.visible = r === cur || !taken.some((t) => overlaps(h.box, t));
+        if (h.group.visible && r !== cur) taken.push(h.box);
+      });
+      if (r.built) makeResident(r, true);
+    });
+    farRooms(p);
+  }
+  /* What a stair hall shows beyond its other door stands in the room's own
+     space, a storey up or down: it's there only for someone on the stairs. */
+  function farRooms(p) {
+    rooms.forEach((r) => r.halls.forEach((h) => {
+      if (h.far) h.far.visible = (p.x - h.at[0]) * h.into[0] + (p.z - h.at[2]) * h.into[2] > 0;
+    }));
+  }
+  /* What stands in for a room until it's built: its walls, floor and ceiling,
+     plain and evenly lit. */
+  function standIn(r) {
+    const H = r.H + 90, geo = new THREE.BoxGeometry(r.W, H, r.D);
+    const wall = r.color ? hexToLinear(r.color).map((v) => v * 0.8 + 0.025) : PLASTER_RGB.map((v, c) => v * [0.92, 0.87, 0.8][c]);
+    const sides = [wall, wall, [0.6, 0.585, 0.55], [0.42, 0.275, 0.15], wall, wall];     // +x -x +y -y +z -z
+    const colour = new Float32Array(72);
+    for (let v = 0; v < 24; v++) colour.set(sides[v >> 2], v * 3);
+    geo.setAttribute("color", new THREE.BufferAttribute(colour, 3));
+    const m = new THREE.Mesh(geo, stubMat);
+    m.position.set(r.cx, H / 2, r.cz);
+    m.visible = false;
+    return m;
+  }
+
+  /* Loads the pictures of the rooms round about, of those in sight and of
+     those a climb is going to, and lets all the others' go. */
+  function settle() {
+    unsettled = false;
+    rooms.forEach((r) => {
+      if (!r.built) return;
+      const keep = r.seen || (r.desc.floor === view.floor && Math.abs(r.i - view.ri) <= RANGE) ||
+        (pre != null && r.desc.floor === pre.floor && Math.abs(r.i - pre.ri) <= 1);
+      makeResident(r, keep);
+      // a probe is a few megabytes of the GPU's memory: a room out of reach
+      // lets its go, and takes a fresh one when it's back
+      if (!keep && r.probeRT) {
+        setProbeEnv(r.probe, neutral);
+        r.probeRT.dispose();
+        r.probeRT = null;
+        r.needProbe = true;
+      }
+    });
+  }
+
+  function applyView() {
+    const cur = rooms[view.ri];
+    unsettled = true;
     markers.forEach((m) => { m.visible = m.userData.ri === view.ri; });
     if (cur && (cur.built || cur.failed)) {
       if (cur.built && cur.needProbe) capture(cur);
-      if (readyFns.length) {
+      if (grain && readyFns.length) {
         const fns = readyFns;
         readyFns = [];
         if (cur.built) render();
@@ -521,12 +718,13 @@ export function createWalk(host, opts) {
   /* fn(ok) once the room you stand in is built and lit — or has failed. */
   function ready(fn) {
     const cur = rooms[view.ri];
-    if (cur && (cur.built || cur.failed)) fn(!!cur.built);
+    if (grain && cur && (cur.built || cur.failed)) fn(!!cur.built);
     else readyFns.push(fn);
   }
 
   /* ---------------------------------------------------------------- pick */
   const ray = new THREE.Raycaster();
+  ray.layers.enable(FLOORS);
   const ndc = new THREE.Vector2();
   function pick(cx, cy) {
     const r = renderer.domElement.getBoundingClientRect();
@@ -574,7 +772,14 @@ export function createWalk(host, opts) {
         m.dispose();
       });
     });
-    rooms.forEach((r) => { if (r.probeRT) r.probeRT.dispose(); });
+    rooms.forEach((r) => {
+      if (r.probeRT) r.probeRT.dispose();
+      [r.lm].concat(r.halls.map((h) => h.lm)).forEach((lm) => { if (lm) { lm.light.dispose(); lm.lean.dispose(); } });
+    });
+    mirrorRT.dispose();
+    lampGeo.dispose();
+    lampMat.dispose();
+    stubMat.dispose();
     Object.values(tex).forEach((rt) => rt.dispose());
     frameTex.forEach((t) => t.dispose());
     exitMat.map.dispose();

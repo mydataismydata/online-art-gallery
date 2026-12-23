@@ -1,9 +1,9 @@
-/* The museum's surfaces, made rather than fetched: the oak boards, the oak of
-   the stair and the woodwork, the limestone of the door surrounds and the
-   plaster's faint unevenness are each drawn once by a fragment shader into a
-   tiling texture on the visitor's own GPU, and the signs — exit, placard,
-   floor marker — are lettered on 2-D canvases. Nothing here is downloaded,
-   so the walk costs the server no more than the paintings themselves. */
+/* The museum's surfaces. The limestone of the door surrounds and the
+   plaster's roller stipple are each drawn once by a fragment shader into a
+   texture on the visitor's own GPU; so is the oak of the floors, the stairs
+   and the woodwork, over the one small picture of real grain that is fetched
+   for it. The signs — exit, placard, floor marker — are lettered on 2-D
+   canvases. */
 
 import * as THREE from "../vendor/three/three.module.min.js";
 
@@ -37,27 +37,29 @@ varying vec2 vUv;
 void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }
 `;
 
-/* Render one fragment shader into a square texture. Albedo goes into an sRGB
-   target (the shader writes linear colour; the hardware encodes it), data
-   maps — roughness, normals — into a linear one. Mipmaps and anisotropy are
-   on, since these surfaces are seen raking away from the eye. */
-function bake(renderer, frag, size, opts) {
-  const rt = new THREE.WebGLRenderTarget(size, size, {
+/* Render one fragment shader into a square texture. Colour goes into an sRGB
+   target (the shader writes linear colour; the hardware encodes it), relief
+   into a linear one. Mipmaps and anisotropy are on, since these surfaces are
+   seen raking away from the eye. `again` is a texture made before, to be
+   drawn afresh. */
+function bake(renderer, frag, size, opts, again) {
+  const rt = again || new THREE.WebGLRenderTarget(size, size, {
     type: THREE.UnsignedByteType,
     colorSpace: opts.srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace,
     generateMipmaps: true,
     minFilter: THREE.LinearMipmapLinearFilter,
     magFilter: THREE.LinearFilter,
     wrapS: THREE.RepeatWrapping,
-    wrapT: THREE.RepeatWrapping,
+    // a board's grain runs on into its own mirror image, so it has no seam
+    wrapT: opts.mirror ? THREE.MirroredRepeatWrapping : THREE.RepeatWrapping,
     // set here or not at all: a render target's sampling is fixed when it's made
     anisotropy: renderer.capabilities.getMaxAnisotropy(),
     depthBuffer: false,
   });
   const mat = new THREE.ShaderMaterial({
     vertexShader: VERT,
-    fragmentShader: NOISE + frag,
-    uniforms: opts.uniforms || {},
+    fragmentShader: "varying vec2 vUv;\nconst float PX = 1.0 / " + rt.width.toFixed(1) + ";\n" + NOISE + frag,
+    uniforms: { uOak: { value: opts.oak || null } },
     depthTest: false,
     depthWrite: false,
   });
@@ -66,210 +68,214 @@ function bake(renderer, frag, size, opts) {
   scene.add(quad);
   const cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   const prevTarget = renderer.getRenderTarget();
-  const prevTone = renderer.toneMapping;
-  renderer.toneMapping = THREE.NoToneMapping;
   renderer.setRenderTarget(rt);
   renderer.render(scene, cam);
   renderer.setRenderTarget(prevTarget);
-  renderer.toneMapping = prevTone;
   quad.geometry.dispose();
   mat.dispose();
   return rt;
 }
 
-/* ---------------------------------------------------------------- oak boards
+/* Relief is kept as slopes, magnified so eight bits hold them finely: a
+   material reads them back with this as its normal map's scale. */
+export const RELIEF = 0.125;
+const PUT_SLOPE = /* glsl */ `
+vec4 putSlope(vec2 s) { return vec4(normalize(vec3(-s / ${RELIEF}, 1.0)) * 0.5 + 0.5, 1.0); }
+`;
 
-   Strip oak, the boards about 14 cm wide and laid in a running bond along the
-   tile's v axis: each column of boards has its own length (a half, a third or
-   a quarter of the tile, so the repeat stays seamless) and its own offset.
-   Every board picks its own tone — honey to tobacco, the spread a real floor
-   of mixed boards has — and carries streaky long grain warped by noise, fine
-   pores, and a hairline of shadow at each joint. The tile is FLOOR_TILE cm
-   square. */
-export const FLOOR_TILE = 336;            // 24 boards of 14 cm across
+/* ----------------------------------------------------------------------- oak
 
-const BOARDS = /* glsl */ `
-uniform float uTile;     // cm the tile covers
-const float BW = 14.0;   // board width, cm
-const int NB = 4;        // boards per column per tile, of random lengths
-// For a point in cm, the board it falls on: id, position along/across it.
-void board(vec2 p, out vec2 id, out vec2 local, out vec2 size) {
-  float col = floor(p.x / BW);
-  float cw = mod(col, uTile / BW);
-  float lens[NB];
+   The grain is real. static/img/oak.webp is sixteen lengths of oak side by
+   side, each BOARD cm wide and PLANK cm long, pieced together from a
+   photograph of an oak floor with its light taken out, so every board has the
+   run of a real one: mostly quiet straight grain, here and there an arch or a
+   dark streak. What a picture that size can't hold is drawn over it: the open
+   pores, hair-thin dashes along the grain that crowd into the dark bands, and
+   the finest fibre between them. Until the picture arrives the boards are
+   plain oak, pores and all. */
+export const BOARD = 14, PLANK = 200, PLANKS = 16;
+const OAK_MID = [0.335, 0.200, 0.098];
+const WOOD = /* glsl */ `
+uniform sampler2D uOak;
+vec4 cubic(float f) { return vec4(f * (-0.5 + f * (1.0 - 0.5 * f)), 1.0 + f * f * (1.5 * f - 2.5), f * (0.5 + f * (2.0 - 1.5 * f)), f * f * (0.5 * f - 0.5)); }
+// board n of the picture, at 0 … 1 across it and along it: a curve through
+// its own points, never past its own edge
+vec3 oak(float n, vec2 at) {
+  vec2 size = vec2(textureSize(uOak, 0));
+  float w = size.x / ${PLANKS}.0;
+  vec2 p = vec2(at.x * w, at.y * size.y) - 0.5, i = floor(p);
+  vec4 wx = cubic(p.x - i.x), wy = cubic(p.y - i.y);
+  vec3 sum = vec3(0.0);
+  for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+    vec2 q = vec2(n * w + clamp(i.x + float(x) - 1.0, 0.0, w - 1.0), clamp(i.y + float(y) - 1.0, 0.0, size.y - 1.0));
+    sum += texelFetch(uOak, ivec2(q + 0.5), 0).rgb * wx[x] * wy[y];
+  }
+  return max(sum, vec3(0.0));
+}
+// the fine work at a spot q (cm across and along) where the picture shows this
+// much grain: what it takes off the colour (x), how rough it is (y), its height (z)
+vec3 fine(vec3 grain, vec2 q, float id) {
+  float y = q.y + id * 371.0;
+  float spring = smoothstep(1.02, 0.60, dot(grain, vec3(0.30, 0.59, 0.11)) / ${(0.30 * OAK_MID[0] + 0.59 * OAK_MID[1] + 0.11 * OAK_MID[2]).toFixed(4)});
+  float pore = vnoise(vec2(q.x * 15.0 + id * 17.0, y * 0.8)) * 0.6 + vnoise(vec2(q.x * 27.0 + 5.0, y * 1.5)) * 0.4;
+  pore = smoothstep(0.50, 0.74, pore) * (0.20 + 0.80 * spring);
+  float fibre = vnoise(vec2(q.x * 9.0 + id * 31.0, y * 0.10)) * 0.55 + vnoise(vec2(q.x * 21.0, y * 0.21)) * 0.45 - 0.5;
+  // the finish sinks into the pores and stands on the hard wood
+  return vec3((1.0 - 0.26 * pore) * (1.0 + 0.11 * fibre), 0.36 + 0.16 * spring + 0.20 * pore + 0.05 * fibre,
+              -0.0016 * spring - 0.0030 * pore + 0.0010 * fibre);
+}
+`;
+const AT_PLANK = /* glsl */ `
+vec2 onPlank(vec2 uv, float n) { return vec2(clamp(uv.x * ${PLANKS}.0 - n, 0.0, 1.0), uv.y); }
+vec3 plankFine(vec3 grain, vec2 uv, float n) {
+  vec2 at = onPlank(uv, n);
+  return fine(grain, vec2((at.x - 0.5) * ${BOARD}.0, at.y * ${PLANK}.0), n + 1.0);
+}
+`;
+/* The floor's boards. The floor's own shader (materials.js) lays them: every
+   board in a room shows its own stretch of one of them, turned either way. */
+const PLANK_COLOR = WOOD + AT_PLANK + /* glsl */ `
+void main() {
+  float n = floor(vUv.x * ${PLANKS}.0);
+  vec3 grain = oak(n, onPlank(vUv, n));
+  vec2 sum = vec2(0.0);
+  for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++)
+    sum += plankFine(grain, vUv + (vec2((float(i) + 0.5) / 3.0, (float(j) + 0.5) / 2.0) - 0.5) * PX, n).xy;
+  gl_FragColor = vec4(grain * sum.x / 6.0, sum.y / 6.0);
+}
+`;
+const PLANK_SLOPE = WOOD + AT_PLANK + PUT_SLOPE + /* glsl */ `
+float h(vec2 uv, float n) { return plankFine(oak(n, onPlank(uv, n)), uv, n).z; }
+void main() {
+  float n = floor(vUv.x * ${PLANKS}.0);
+  vec2 d = vec2(PX * 0.7, 0.0);
+  gl_FragColor = putSlope(vec2(h(vUv + d.xy, n) - h(vUv - d.xy, n), h(vUv + d.yx, n) - h(vUv - d.yx, n)) / (1.4 * PX * vec2(${PLANKS * BOARD}.0, ${PLANK}.0)));
+}
+`;
+
+/* Oak for the woodwork — treads and risers, handrails, skirting, the frames
+   of the lunettes: five staves of 12 cm, each cut from one of the same boards. */
+export const OAK_TILE = [60, PLANK], STAVES = 5;
+const OAK_COLOR = WOOD + /* glsl */ `
+void main() {
+  float k = floor(vUv.x * ${STAVES}.0), n = mod(k * 3.0 + 2.0, ${PLANKS}.0);
+  vec2 at = vec2((0.5 * ${(BOARD - OAK_TILE[0] / STAVES).toFixed(1)} + fract(vUv.x * ${STAVES}.0) * ${(OAK_TILE[0] / STAVES).toFixed(1)}) / ${BOARD}.0, vUv.y);
+  vec3 grain = oak(n, at);
   float sum = 0.0;
-  for (int k = 0; k < NB; k++) {
-    float l = 0.5 + hash11(cw * 13.71 + float(k) * 3.17 + 0.5);
-    lens[k] = l;
-    sum += l;
+  for (int i = 0; i < 3; i++) for (int j = 0; j < 2; j++)
+    sum += fine(grain, vec2((at.x - 0.5) * ${BOARD}.0, at.y * ${PLANK}.0) + (vec2((float(i) + 0.5) / 3.0, (float(j) + 0.5) / 2.0) - 0.5) * PX * vec2(${OAK_TILE[0]}.0, ${PLANK}.0), k + 40.0).x;
+  gl_FragColor = vec4(grain * sum / 6.0 * (0.94 + 0.12 * hash11(k + 2.2)), 1.0);
+}
+`;
+
+/* ----------------------------------------------------------------- limestone
+
+   A shelly limestone, honed: pale and warm, faintly clouded, peppered with
+   grains and broken bits of shell a few millimetres long, and pitted where
+   some of them have dropped out. The tile is STONE_TILE cm. */
+export const STONE_TILE = 96;
+const STONE = PUT_SLOPE + /* glsl */ `
+// bits of shell: one in most cells of a jittered grid, a leaning sliver.
+// Returns how much of one is here, and its own shade in k.
+float shell(vec2 p, float per, float keep, out float k) {
+  vec2 i = floor(p), f = fract(p);
+  float best = 0.0; k = 0.0;
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 o = vec2(float(x), float(y)), id = mod(i + o, per);
+    float h = hash21(id + 3.7);
+    if (h > keep) continue;
+    vec2 c = o + vec2(hash21(id + 11.0), hash21(id + 23.0)) - f;
+    float a = 6.2832 * hash21(id + 37.0), ca = cos(a), sa = sin(a);
+    c = vec2(ca * c.x + sa * c.y, -sa * c.x + ca * c.y);
+    c.y += 0.6 * c.x * c.x;                         // a curl to it
+    float s = 0.18 + 0.34 * hash21(id + 51.0);
+    float d = length(c / vec2(s, s * (0.16 + 0.34 * hash21(id + 67.0))));
+    float m = 1.0 - smoothstep(0.55, 1.0, d);
+    if (m > best) { best = m; k = hash21(id + 83.0) * 2.0 - 1.0; }
   }
-  float off = hash11(cw * 5.31 + 2.7) * uTile;
-  float y = mod(p.y + off, uTile);
-  float acc = 0.0;
-  id = vec2(cw, float(NB - 1));
-  local = vec2(p.x - col * BW, 0.0);
-  size = vec2(BW, uTile);
-  for (int k = 0; k < NB; k++) {
-    float L = lens[k] / sum * uTile;
-    if (y < acc + L || k == NB - 1) {
-      id = vec2(cw, float(k));
-      local = vec2(p.x - col * BW, y - acc);
-      size = vec2(BW, L);
-      return;
-    }
-    acc += L;
+  return best;
+}
+// pits: small ragged holes, thicker in some beds than others
+float pits(vec2 uv) {
+  vec2 q = uv * 120.0 + 0.7 * vec2(tnoise(uv * 300.0, vec2(300.0)), tnoise(uv * 300.0 + 17.0, vec2(300.0)));
+  vec2 i = floor(q), f = fract(q);
+  float best = 0.0, much = 0.02 + 0.09 * tnoise(uv * vec2(4.0, 11.0) + 5.0, vec2(4.0, 11.0));
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+    vec2 o = vec2(float(x), float(y)), id = mod(i + o, 120.0);
+    float h = hash21(id + 91.0);
+    if (h > much) continue;
+    float s = 0.08 + 0.26 * pow(hash21(id + 5.0), 2.0);
+    vec2 c = (o + vec2(hash21(id + 61.0), hash21(id + 73.0)) - f) * vec2(1.0, 1.5);
+    best = max(best, 1.0 - smoothstep(s * 0.6, s, length(c)));
   }
+  return best;
 }
-float edgeDist(vec2 local, vec2 size) {
-  return min(min(local.x, size.x - local.x), min(local.y, size.y - local.y));
-}
+float grain(vec2 uv) { return 0.5 * tnoise(uv * 512.0, vec2(512.0)) + 0.5 * tnoise(uv * 330.0, vec2(330.0)) - 0.5; }
 `;
-
-const FLOOR_ALBEDO = BOARDS + /* glsl */ `
-varying vec2 vUv;
+const STONE_COLOR = STONE + /* glsl */ `
 void main() {
-  vec2 p = vUv * uTile;
-  vec2 id, local, size;
-  board(p, id, local, size);
-  float r1 = hash21(id), r2 = hash21(id + 17.3), r3 = hash21(id + 41.9);
-  // board tone, in linear light: pale honey to a mellow amber, most boards
-  // between, a few at either end — the spread of a real strip-oak floor
-  vec3 pale = vec3(0.45, 0.29, 0.155), deep = vec3(0.28, 0.165, 0.08);
-  float t = 0.12 + 0.76 * (0.5 + 0.5 * sin((r1 - 0.5) * 3.14159));
-  vec3 c = mix(pale, deep, t);
-  c *= 0.95 + 0.1 * r2;
-  c.r *= 0.98 + 0.04 * r3;
-  // long grain: streaks along the board, warped, varying in strength per board
-  vec2 g = vec2(local.x + r2 * 40.0, local.y + r3 * 300.0);
-  float warp = tfbm(vec2(g.x * 0.12, g.y * 0.012), vec2(64.0, 64.0));
-  float streak = sin((g.x * 1.1 + warp * 9.0) * 1.7) * 0.5 + 0.5;
-  streak = pow(streak, 3.0);
-  float fine = tfbm(vec2(g.x * 2.6, g.y * 0.09), vec2(256.0, 256.0));
-  c *= 1.0 - 0.13 * streak * (0.55 + 0.6 * r3) - 0.08 * (fine - 0.5);
-  // the occasional figure: soft darker flecks across the grain (medullary rays)
-  float fleck = smoothstep(0.78, 0.95, vnoise(vec2(g.x * 0.9, g.y * 0.35) + id * 13.0));
-  c *= 1.0 - 0.08 * fleck * r2;
-  // slow tonal drift along the board's length
-  c *= 0.95 + 0.1 * vnoise(vec2(id.x * 3.0, local.y * 0.02 + id.y * 5.0));
-  // the joint: a hairline of shadow and a slightly darker eased edge
-  float e = edgeDist(local, size);
-  c *= mix(0.5, 1.0, smoothstep(0.0, 0.2, e));
-  c *= mix(0.9, 1.0, smoothstep(0.2, 0.9, e));
+  float cloud = tfbm(vUv * 5.0, vec2(5.0)) - 0.5, warm = tfbm(vUv * 7.0 + 3.0, vec2(7.0)) - 0.5;
+  vec3 c = vec3(0.595, 0.548, 0.470) * (1.0 + 0.16 * cloud);
+  c *= vec3(1.0 + 0.05 * warm, 1.0, 1.0 - 0.09 * warm);
+  float k1, k2, k3;
+  float s1 = shell(vUv * 34.0, 34.0, 0.55, k1), s2 = shell(vUv * 90.0, 90.0, 0.7, k2), s3 = shell(vUv * 210.0, 210.0, 0.8, k3);
+  c *= 1.0 + 0.13 * s1 * k1 + 0.15 * s2 * k2 + 0.13 * s3 * k3;
+  c *= 1.0 + 0.16 * grain(vUv);
+  c *= 1.0 - 0.24 * pits(vUv);
   gl_FragColor = vec4(c, 1.0);
 }
 `;
-
-const FLOOR_ROUGH = BOARDS + /* glsl */ `
-varying vec2 vUv;
+const STONE_SLOPE = STONE + /* glsl */ `
+float h(vec2 uv) { float k; return -0.010 * pits(uv) + 0.004 * grain(uv) + 0.002 * shell(uv * 90.0, 90.0, 0.7, k); }
 void main() {
-  vec2 p = vUv * uTile;
-  vec2 id, local, size;
-  board(p, id, local, size);
-  float r = hash21(id + 5.0);
-  float fine = tfbm(vec2(local.x * 1.8 + r * 20.0, local.y * 0.08), vec2(128.0, 128.0));
-  float rough = 0.25 + 0.08 * r + 0.07 * (fine - 0.5);
-  float e = edgeDist(local, size);
-  rough = mix(0.62, rough, smoothstep(0.0, 0.35, e));
-  // MeshStandardMaterial reads roughness from green
-  gl_FragColor = vec4(1.0, rough, 0.0, 1.0);
+  vec2 d = vec2(PX, 0.0);
+  gl_FragColor = putSlope(vec2(h(vUv + d.xy) - h(vUv - d.xy), h(vUv + d.yx) - h(vUv - d.yx)) / (2.0 * PX * ${STONE_TILE}.0));
 }
 `;
 
-/* The joints as a normal map: each board's eased edge rolls the surface
-   away, so the reflections in the floor break at every board as they do on a
-   real one. */
-const FLOOR_NORMAL = BOARDS + /* glsl */ `
-varying vec2 vUv;
-float height(vec2 p) {
-  vec2 id, local, size;
-  board(p, id, local, size);
-  float e = edgeDist(local, size);
-  float bevel = smoothstep(0.0, 0.5, e);
-  // a faint cup across each board and a little unevenness
-  float cup = 0.04 * cos((local.x / size.x - 0.5) * 3.14159);
-  return bevel * 0.35 + cup + 0.02 * hash21(id);
+/* ------------------------------------------------------------------- plaster
+
+   Painted with a roller: a close stipple of low bumps, thicker here than
+   there, over the slow unevenness of hand-floated plaster. Relief only — the
+   light does the rest. The tile is PLASTER_TILE cm. */
+export const PLASTER_TILE = 64;
+const PLASTER_SLOPE = PUT_SLOPE + /* glsl */ `
+float h(vec2 uv) {
+  vec2 w = uv + 0.004 * (vec2(tnoise(uv * 40.0, vec2(40.0)), tnoise(uv * 40.0 + 7.0, vec2(40.0))) - 0.5);
+  float stipple = 0.55 * tnoise(w * 150.0, vec2(150.0)) + 0.30 * tnoise(w * 256.0 + 3.0, vec2(256.0)) + 0.15 * tnoise(uv * 420.0, vec2(420.0));
+  float thick = 0.45 + 0.9 * tnoise(uv * 9.0 + 2.0, vec2(9.0));
+  return 0.024 * smoothstep(0.30, 0.78, stipple) * thick + 0.05 * tnoise(uv * 8.0, vec2(8.0)) + 0.020 * tnoise(uv * 21.0 + 5.0, vec2(21.0));
 }
 void main() {
-  vec2 p = vUv * uTile;
-  float d = uTile / 2048.0;
-  float hx = height(p + vec2(d, 0.0)) - height(p - vec2(d, 0.0));
-  float hy = height(p + vec2(0.0, d)) - height(p - vec2(0.0, d));
-  vec3 n = normalize(vec3(-hx / (2.0 * d), -hy / (2.0 * d), 1.0));
-  gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
+  vec2 d = vec2(PX, 0.0);
+  gl_FragColor = putSlope(vec2(h(vUv + d.xy) - h(vUv - d.xy), h(vUv + d.yx) - h(vUv - d.yx)) / (2.0 * PX * ${PLASTER_TILE}.0));
 }
 `;
 
-/* ------------------------------------------------------------- solid oak
-
-   One plank's worth of oak for the woodwork: treads and risers, handrails,
-   skirting, the frames of the lunettes. Straight grain along u. */
-const OAK_ALBEDO = /* glsl */ `
-varying vec2 vUv;
-void main() {
-  vec2 g = vUv * vec2(60.0, 240.0);   // cm: 60 across, 240 along
-  vec3 c = vec3(0.42, 0.28, 0.15);
-  float warp = tfbm(vec2(g.x * 0.15, g.y * 0.02), vec2(9.0, 4.8) * 2.0);
-  float streak = pow(sin((g.x * 1.3 + warp * 8.0) * 1.6) * 0.5 + 0.5, 3.0);
-  float fine = tfbm(vec2(g.x * 3.0, g.y * 0.1), vec2(180.0, 24.0));
-  c *= 1.0 - 0.16 * streak - 0.10 * (fine - 0.5);
-  c *= 0.95 + 0.1 * tnoise(vec2(g.x * 0.05, g.y * 0.01), vec2(3.0, 2.4));
-  gl_FragColor = vec4(c, 1.0);
-}
-`;
-
-/* -------------------------------------------------------------- limestone
-
-   Lioz-like limestone for the door surrounds: pale warm grey, soft clouds of
-   tone, a few faint veins, and the fine speckle of a honed face. The tile
-   is 120 cm. */
-const STONE_ALBEDO = /* glsl */ `
-varying vec2 vUv;
-void main() {
-  vec2 p = vUv * 8.0;
-  vec3 base = vec3(0.60, 0.56, 0.49);
-  float cloud = tfbm(p, vec2(8.0));
-  float cloud2 = tfbm(p * 2.3 + 7.0, vec2(8.0) * 2.0);
-  vec3 c = base * (0.90 + 0.16 * cloud + 0.06 * cloud2);
-  float v = abs(tfbm(p * 1.5 + vec2(cloud * 2.0, 0.0), vec2(12.0)) - 0.5);
-  c *= 1.0 - 0.10 * (1.0 - smoothstep(0.0, 0.025, v));
-  float speck = tnoise(vUv * 900.0, vec2(900.0));
-  c *= 0.97 + 0.05 * speck;
-  gl_FragColor = vec4(c, 1.0);
-}
-`;
-
-/* --------------------------------------------------------------- plaster
-
-   Barely-there unevenness for the walls and vaults: a normal map of soft
-   trowel undulation so a raking light finds the surface hand-made. Tile
-   200 cm. */
-const PLASTER_NORMAL = /* glsl */ `
-varying vec2 vUv;
-float h(vec2 p) { return tfbm(p, vec2(16.0)) + 0.35 * tnoise(p * 9.0, vec2(144.0)); }
-void main() {
-  vec2 p = vUv * 16.0;
-  float d = 16.0 / 512.0;
-  float hx = h(p + vec2(d, 0.0)) - h(p - vec2(d, 0.0));
-  float hy = h(p + vec2(0.0, d)) - h(p - vec2(0.0, d));
-  vec3 n = normalize(vec3(-hx * 0.9, -hy * 0.9, 1.0));
-  gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
-}
-`;
-
-/* Every procedural texture the museum uses, drawn once per walk. `small`
-   halves the sizes for phones, whose GPU memory is the scarce thing. */
+/* Every texture the museum draws for itself, once per walk. `small` halves
+   the sizes for phones, whose GPU memory is the scarce thing. */
 export function makeTextures(renderer, small) {
   const S = small ? 1024 : 2048;
-  const tile = { uTile: { value: FLOOR_TILE } };
-  const t = {
-    floorMap: bake(renderer, FLOOR_ALBEDO, S, { srgb: true, uniforms: tile }),
-    floorRough: bake(renderer, FLOOR_ROUGH, S / 2, { uniforms: tile }),
-    floorNormal: bake(renderer, FLOOR_NORMAL, S, { uniforms: tile }),
-    oakMap: bake(renderer, OAK_ALBEDO, 1024, { srgb: true }),
-    stoneMap: bake(renderer, STONE_ALBEDO, small ? 512 : 1024, { srgb: true }),
-    plasterNormal: bake(renderer, PLASTER_NORMAL, 512, {}),
+  // plain oak, till its picture comes
+  const plain = new THREE.DataTexture(new Uint8Array(4 * PLANKS).map((_, k) => [156, 124, 88, 255][k & 3]), PLANKS, 1);
+  plain.colorSpace = THREE.SRGBColorSpace;
+  plain.needsUpdate = true;
+  const tex = {
+    plankMap: bake(renderer, PLANK_COLOR, S, { srgb: true, oak: plain }),
+    plankSlope: bake(renderer, PLANK_SLOPE, S, { oak: plain }),
+    oakMap: bake(renderer, OAK_COLOR, S / 2, { srgb: true, mirror: true, oak: plain }),
+    stoneMap: bake(renderer, STONE_COLOR, S / 2, { srgb: true }),
+    stoneSlope: bake(renderer, STONE_SLOPE, S / 2, {}),
+    plasterSlope: bake(renderer, PLASTER_SLOPE, S / 2, {}),
   };
-  return t;
+  plain.dispose();
+  return tex;
+}
+/* The picture of the grain is here: the same oak again, with it. */
+export function layGrain(renderer, tex, oak) {
+  bake(renderer, PLANK_COLOR, 0, { oak }, tex.plankMap);
+  bake(renderer, PLANK_SLOPE, 0, { oak }, tex.plankSlope);
+  bake(renderer, OAK_COLOR, 0, { oak }, tex.oakMap);
 }
 
 /* -------------------------------------------------------------- canvases */
@@ -281,6 +287,46 @@ function canvasTexture(cv, srgb) {
   tex.generateMipmaps = true;
   tex.minFilter = THREE.LinearMipmapLinearFilter;
   return tex;
+}
+
+/* A gilt frame's photograph, made ready to wrap round a moulding. It was cut
+   out of a bright background: its outer few pixels are pale with it, its
+   inner edge too, and the opening is empty. Both edges are replaced by the
+   clean gilding next to them, turned back on itself, and so is the opening,
+   so nothing pale or black can creep in where the moulding ends. `f` says how
+   wide each side's strip is, in pixels (arch.js). */
+export const FRAME_PNG = [
+  { W: 1332, H: 459, t: 62, r: 64, b: 62, l: 66 },
+  { W: 647, H: 807, t: 114, r: 111, b: 110, l: 113 },
+];
+export function frameTexture(image, f) {
+  const W = image.width, H = image.height;
+  const cv = document.createElement("canvas");
+  cv.width = W; cv.height = H;
+  const g = cv.getContext("2d", { willReadFrequently: true });
+  g.drawImage(image, 0, 0);
+  const img = g.getImageData(0, 0, W, H), src = new Uint32Array(img.data.buffer.slice(0)), dst = new Uint32Array(img.data.buffer);
+  const OUT = Math.round(f.t * 0.1), IN = Math.max(3, Math.round(f.t * 0.05));
+  const back = (d, most) => Math.min(d, most);
+  const x0 = f.l - IN, x1 = W - 1 - f.r + IN, y0 = f.t - IN, y1 = H - 1 - f.b + IN;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let sx = x, sy = y;
+    if (x > x0 && x < x1 && y > y0 && y < y1) {
+      // the sight edge and the opening: from whichever side is nearest
+      const l = x - x0, r = x1 - x, t = y - y0, b = y1 - y, m = Math.min(l, r, t, b);
+      if (m === l) sx = x0 - back(l, x0 - OUT);
+      else if (m === r) sx = x1 + back(r, W - 1 - OUT - x1);
+      else if (m === t) sy = y0 - back(t, y0 - OUT);
+      else sy = y1 + back(b, H - 1 - OUT - y1);
+    }
+    if (sx < OUT) sx = 2 * OUT - sx; else if (sx > W - 1 - OUT) sx = 2 * (W - 1 - OUT) - sx;
+    if (sy < OUT) sy = 2 * OUT - sy; else if (sy > H - 1 - OUT) sy = 2 * (H - 1 - OUT) - sy;
+    dst[y * W + x] = src[sy * W + sx] | 0xff000000;
+  }
+  g.putImageData(img, 0, 0);
+  const t = canvasTexture(cv);
+  t.anisotropy = 8;
+  return t;
 }
 
 /* The green emergency-exit sign (ISO 7010 E002 style): a running figure, the
@@ -333,15 +379,14 @@ export function exitSignTexture(dir) {
 }
 
 /* The wall placard: artist, title and date, medium and size, set the way the
-   old CSS label set them — drawn at 24 px per centimetre so it stays crisp
+   old CSS label set them — drawn at K px per centimetre, enough to stay crisp
    to a visitor's nose. */
-export function placardTexture(lb, wcm, hcm) {
-  const K = 24;
+export function placardTexture(lb, wcm, hcm, K) {
   const W = Math.round(wcm * K), H = Math.round(hcm * K);
   const cv = document.createElement("canvas");
   cv.width = W; cv.height = H;
   const g = cv.getContext("2d");
-  g.fillStyle = "#efe9dc";
+  g.fillStyle = "#f7f4ee";
   g.fillRect(0, 0, W, H);
   const pad = 1.6 * K;
   const maxW = W - 2 * pad;

@@ -6,35 +6,40 @@
 
    - thick walls of warm white plaster, and every doorway — from room to
      room, the front door, the stairs, a closed door — a squared opening cut
-     deep through the wall and framed in a limestone surround;
+     deep through the wall and framed in a limestone architrave: three
+     fasciae stepping outward to a raised backband, mitred at the corners
+     and standing on a low base of the same stone;
    - a vault over the room: a run of groin vaults (two barrels crossing, so
      each bay draws an arch on the side walls), a single barrel with a
      frosted half-round window in each free end wall, or — for the largest
      rooms — a flat ceiling opened in the middle into a tall skylight well
      edged in LED;
-   - strip-oak floors and a slim oak skirting;
+   - a slim plaster cornice where the vault springs, its ledge hiding the
+     lamps that wash the vault;
+   - oak-board floors and an oak skirting;
    - a white track hung on rods along each hung wall, one spotlight per
      painting aimed at it (for a big canvas, an even flood over the whole
      picture), small recessed downlights in the vault, and a
      green exit sign over the doors that lead back toward the entrance.
 
    Its output is what the light baker and the renderer need: SURFACES (the
-   big pieces that get a baked light map, each with a parametrisation and a
-   mesh), DERIVED pieces (trim that borrows a parent surface's light),
-   PLAIN meshes (fittings lit by the reflection probe alone), and the LIGHTS,
-   EMITTERS and OPENINGS that light the room. */
+   pieces that get a baked light map, each with a parametrisation and a
+   mesh; the mouldings among them come from mould.js), PLAIN meshes (fittings
+   lit by the reflection probe alone), and the LIGHTS, EMITTERS and OPENINGS
+   that light the room. */
 
 import * as THREE from "../vendor/three/three.module.min.js";
 import { Geo, add, sub, mul, dot, norm, comb, UP, DOWN, box, obox, cylinder, disc } from "./geo.js";
-import { PLASTER_RGB, FLOOR_RGB, STONE_RGB, OAK_RGB, hexToLinear } from "./materials.js";
+import { profile, runMoulding, horizon, ovolo, cavetto, join } from "./mould.js";
+import { PLASTER_RGB, CEILING_RGB, FLOOR_RGB, STONE_RGB, OAK_RGB, finished, hexToLinear } from "./materials.js";
+import { PLASTER_TILE, STONE_TILE, OAK_TILE, STAVES, FRAME_PNG } from "./textures.js";
 
 export const REVEAL = 40;          // the walls' thickness at a doorway, cm (keep = MU_REVEAL)
-const SKIRT_H = 7, SKIRT_T = 1.6;  // oak skirting
-const STONE_W = 24, STONE_P = 4;   // limestone door surround: band width, how proud of the wall
+const STONE_W = 24;                // the limestone architrave's width round a door
 const FRAME_W = 9;                 // picture frame moulding width (keep = MU_FRAME)
 const E_ART = Math.PI * 0.3;       // irradiance a spotlight lays on its painting's centre: a lift, not a blaze
-const WARM = [1.0, 0.955, 0.895];  // the spots' 3800 K
-const WASH = [1.0, 0.97, 0.93];    // the vault's hidden uplighting
+const WARM = [1.0, 0.96, 0.905];   // the spots' 3800 K
+export const WASH = [1.0, 0.97, 0.93];    // the cove's, and the downlights'
 const DAY = [0.88, 0.94, 1.0];
 
 /* ------------------------------------------------------------- the frame */
@@ -125,7 +130,13 @@ function ceilingY(c, x, z) {
    A Surface is a baked piece: U×V centimetres of parameter space, a map from
    (u, v) to world position and normal, which (u, v) are really on it, its
    reflectance, and its mesh, whose vertices carry their (u, v) so the baker
-   can place them in the room's light-map atlas. */
+   can place them in the room's light-map atlas. What else the baker reads:
+     cutU, cutV     where its patches must break (a door's edges)
+     gridU, gridV   the edges its light is gathered more closely along
+     side(u, v)     ≥ 0 on the surface, falling through 0 at its edge
+     clampIn(u, v)  the nearest place that is on it
+     boxes, near    what stands proud of it: throwing lamp shadows, and
+                    dimming it close by */
 let SID = 0;
 export function surface(o) {
   return Object.assign({ id: SID++, t: 5, patch: true, occ: null, special: null }, o);
@@ -134,6 +145,7 @@ export function surface(o) {
 /* A planar surface on a frame: P = O + a*u + b*v (+ n*off), normal n. */
 export function planeFns(O, a, b, n) {
   return {
+    O, a, b, n,
     P: (u, v) => [O[0] + a[0] * u + b[0] * v, O[1] + a[1] * u + b[1] * v, O[2] + a[2] * u + b[2] * v],
     N: () => n,
   };
@@ -157,12 +169,13 @@ export function planeMesh(geo, contour, holes, O, a, b, n, uvScale, tint) {
   tris.forEach((t) => geo.tri(ids[t[0]], ids[t[1]], ids[t[2]]));
 }
 
-/* ------------------------------------------------------------------ walls */
+/* ------------------------------------------------------------------ walls
 
-function wallContour(w, top) {
+   A wall is two pieces, parted by the cornice: below it the plain wall with
+   its doorways, above it the lunette the vault draws on it. */
+function wallContour(w, H) {
   const pts = [[0, 0]];
-  const doors = w.doors.slice().sort((p, q) => p.uc - q.uc);
-  doors.forEach((d) => {
+  w.doors.slice().sort((p, q) => p.uc - q.uc).forEach((d) => {
     const l = d.uc - d.ow / 2, r = d.uc + d.ow / 2;
     pts.push([l, 0]);
     if (d.arch) {
@@ -180,31 +193,28 @@ function wallContour(w, top) {
     }
     pts.push([r, 0]);
   });
-  pts.push([w.len, 0]);
-  const step = 6;
-  const n = Math.max(1, Math.ceil(w.len / step));
-  for (let k = n; k >= 0; k--) {
-    const u = (k / n) * w.len;
-    pts.push([u, top(u)]);
-  }
+  pts.push([w.len, 0], [w.len, H], [0, H]);
   // drop consecutive duplicates (earcut dislikes them)
   return pts.filter((p, i) => i === 0 || Math.hypot(p[0] - pts[i - 1][0], p[1] - pts[i - 1][1]) > 0.01);
 }
 
-/* Clip a polygon to the half plane v <= h (keep = "below") or v >= h. */
-function clipV(pts, h, keep) {
-  const inside = (p) => (keep === "below" ? p[1] <= h + 1e-6 : p[1] >= h - 1e-6);
-  const out = [];
-  for (let k = 0; k < pts.length; k++) {
-    const a = pts[k], b = pts[(k + 1) % pts.length];
-    const ia = inside(a), ib = inside(b);
-    if (ia) out.push(a);
-    if (ia !== ib) {
-      const t = (h - a[1]) / (b[1] - a[1]);
-      out.push([a[0] + (b[0] - a[0]) * t, h]);
+/* The arches a vault draws on a wall, as [u, height above the springing]:
+   the very points the vault's own mesh has along that wall, so the two meet
+   edge to edge. The wall is carried on a little behind the vault. */
+const ARC = 48;              // segments to a half ellipse
+function archesOn(w, c) {
+  const alongWall = Math.abs(w.a[0] * c.A[0] + w.a[2] * c.A[2]) > 0.5;
+  const arcs = [];
+  if (!alongWall) arcs.push([w.len / 2, w.len / 2]);                 // [middle, half span]
+  else if (c.type === "groin") for (let k = 0; k < c.bays; k++) arcs.push([(k + 0.5) * c.Lb, c.Lb / 2]);
+  return arcs.map(([m, a]) => {
+    const pts = [];
+    for (let k = 0; k <= ARC; k++) {
+      const th = (k / ARC) * Math.PI;
+      pts.push([m - a * Math.cos(th), c.R * Math.sin(th)]);
     }
-  }
-  return out.filter((p, i) => i === 0 || Math.hypot(p[0] - out[i - 1][0], p[1] - out[i - 1][1]) > 0.01);
+    return pts;
+  });
 }
 
 function inDoor(w, u, v) {
@@ -223,9 +233,10 @@ function inDoor(w, u, v) {
 /* One web of a groin bay or a whole barrel: part of an elliptic cylinder.
    Frame: origin o (on the axis, at springing height), axis unit A (u runs
    along it from `u0` to `u1`), profile unit C across, half-span `a`, rise R.
-   The profile point at angle th: across = -a cos th, up = R sin th. `inside`
-   decides which (u, th) belong to the web. */
-export function vaultSurface(o, A, C, u0, u1, a, R, inside, nP, nQ, domain) {
+   The profile point at angle th: across = -a cos th, up = R sin th. A groin's
+   web is only the part of the cylinder with |u| ≥ web·|cos th|, which is where
+   its neighbours cut it off; `domain` spreads the mesh over what is left. */
+export function vaultSurface({ o, A, C, u0, u1, a, R, web, nP, nQ, domain, gridU, t }) {
   const rAvg = (a + R) / 2;
   const V = Math.PI * rAvg;
   const P = (u, v) => {
@@ -241,64 +252,73 @@ export function vaultSurface(o, A, C, u0, u1, a, R, inside, nP, nQ, domain) {
     const l = Math.hypot(nc, ny) || 1;
     return [C[0] * nc / l, ny / l, C[2] * nc / l];
   };
+  // the true length round the profile, for the plaster's texture
+  const arc = [0];
+  for (let k = 1; k <= 96; k++) {
+    const th = (k - 0.5) / 96 * Math.PI;
+    arc.push(arc[k - 1] + Math.hypot(a * Math.sin(th), R * Math.cos(th)) * Math.PI / 96);
+  }
+  const round = (th) => { const x = Math.min(95.999, Math.max(0, th / Math.PI * 96)), k = Math.floor(x); return arc[k] + (arc[k + 1] - arc[k]) * (x - k); };
   const geo = new Geo();
-  // mesh over the web's own domain: `domain(p, q)` → (u, th)
   const ids = [];
   for (let i = 0; i <= nP; i++) {
     const row = [];
     for (let j = 0; j <= nQ; j++) {
       const [u, th] = domain(i / nP, j / nQ);
       const v = th * rAvg;
-      row.push(geo.v(P(u, v), N(u, v), [u / 200, v / 200], [u - u0, v]));
+      row.push(geo.v(P(u, v), N(u, v), [u / PLASTER_TILE, round(th) / PLASTER_TILE], [u - u0, v]));
     }
     ids.push(row);
   }
   for (let i = 0; i < nP; i++) for (let j = 0; j < nQ; j++)
     geo.quad(ids[i][j], ids[i + 1][j], ids[i + 1][j + 1], ids[i][j + 1]);
-  return surface({
-    mat: "ceiling", U: u1 - u0, V: V, t: 6, rho: PLASTER_RGB,
+  const s = surface({
+    mat: "ceiling", U: u1 - u0, V: V, t: t || 6, rho: CEILING_RGB,
     P: (u, v) => P(u + u0, v), N: (u, v) => N(u + u0, v),
-    inside: (u, v) => inside(u + u0, v / rAvg),
+    TU: () => A,
+    TV: (u, v) => {
+      const th = v / rAvg, x = a * Math.sin(th), y = R * Math.cos(th), l = Math.hypot(x, y) || 1;
+      return [C[0] * x / l, y / l, C[2] * x / l];
+    },
+    gridU: gridU || [0, u1 - u0], gridV: web ? [] : [0, V],
     geo: geo, kind: "vault",
   });
+  if (web) {
+    s.side = (u, v) => Math.abs(u + u0) - web * Math.abs(Math.cos(v / rAvg));
+    s.clampIn = (u, v) => {
+      const least = Math.min(web, web * Math.abs(Math.cos(v / rAvg)) + 0.4), x = u + u0;
+      return Math.abs(x) >= least ? [u, v] : [(u1 <= 0 ? -least : least) - u0, v];
+    };
+  }
+  return s;
 }
 
 function buildCeiling(c, fr, S, plain, M, out) {
   const Hs = c.Hs;
   if (c.type === "barrel") {
-    const o = [c.ctr[0], Hs, c.ctr[2]];
-    S.push(vaultSurface(o, c.A, c.C, -c.Lh, c.Lh, c.a, c.R, () => true,
-      Math.max(4, Math.ceil(c.along / 60)), 40,
-      (p, q) => [-c.Lh + p * c.along, q * Math.PI]));
+    S.push(vaultSurface({ o: [c.ctr[0], Hs, c.ctr[2]], A: c.A, C: c.C, u0: -c.Lh, u1: c.Lh, a: c.a, R: c.R,
+      nP: Math.max(4, Math.ceil(c.along / 60)), nQ: ARC, domain: (p, q) => [-c.Lh + p * c.along, q * Math.PI] }));
     return;
   }
   if (c.type === "groin") {
-    const b = c.Lb / 2;
+    // A web's mesh fans out from the crown: p walks to the wall along the
+    // groins, by equal angles so they stay round, and q crosses from one
+    // groin to the other. Its neighbour's mesh has the same points along the
+    // groin they share.
+    const fan = (half) => (sgn) => (p, q) => {
+      const f = p * Math.PI / 2;
+      return [sgn * half * Math.sin(f), Math.PI / 2 + f * (2 * q - 1)];
+    };
+    const b = c.Lb / 2, longWeb = fan(b), sideWeb = fan(c.a);
     for (let k = 0; k < c.bays; k++) {
-      const sc = -c.Lh + (k + 0.5) * c.Lb;
-      const bayC = comb(c.ctr, c.A, sc, UP, Hs);
-      // the two longitudinal webs (toward the bay ends): axis A, profile across C
+      const o = comb(c.ctr, c.A, -c.Lh + (k + 0.5) * c.Lb, UP, Hs);
       [1, -1].forEach((sgn) => {
-        const o = bayC;
-        S.push(vaultSurface(o, c.A, c.C, sgn > 0 ? 0 : -b, sgn > 0 ? b : 0, c.a, c.R,
-          (u, th) => Math.abs(Math.cos(th)) <= Math.abs(u) / b + 1e-6,
-          18, 28,
-          (p, q) => {
-            const u = sgn * b * p;
-            const across = c.a * (q * 2 - 1) * p;          // -a p .. a p
-            return [u, Math.acos(Math.max(-1, Math.min(1, -across / c.a)))];
-          }));
-      });
-      // the two transverse webs (toward the side walls): axis C, profile along A
-      [1, -1].forEach((sgn) => {
-        S.push(vaultSurface(bayC, c.C, c.A, sgn > 0 ? 0 : -c.a, sgn > 0 ? c.a : 0, b, c.R,
-          (u, th) => Math.abs(Math.cos(th)) <= Math.abs(u) / c.a + 1e-6,
-          18, 28,
-          (p, q) => {
-            const u = sgn * c.a * p;
-            const al = b * (q * 2 - 1) * p;
-            return [u, Math.acos(Math.max(-1, Math.min(1, -al / b)))];
-          }));
+        // toward the bay's ends: along the room's axis, its profile across
+        S.push(vaultSurface({ o, A: c.A, C: c.C, u0: sgn > 0 ? 0 : -b, u1: sgn > 0 ? b : 0, a: c.a, R: c.R, web: b,
+          nP: 24, nQ: ARC, domain: longWeb(sgn), gridU: [sgn > 0 ? b : 0] }));
+        // toward the side walls: across the room, its profile along it
+        S.push(vaultSurface({ o, A: c.C, C: c.A, u0: sgn > 0 ? 0 : -c.a, u1: sgn > 0 ? c.a : 0, a: b, R: c.R, web: c.a,
+          nP: 24, nQ: ARC, domain: sideWeb(sgn), gridU: [sgn > 0 ? c.a : 0] }));
       });
     }
     return;
@@ -310,8 +330,9 @@ function buildCeiling(c, fr, S, plain, M, out) {
   const geo = new Geo();
   // facing down: u along +x, v along +z, normal -y
   planeMesh(geo, [[0, 0], [W, 0], [W, D], [0, D]],
-    [[[wx0, wz0], [wx0, wz1], [wx1, wz1], [wx1, wz0]]], O, [1, 0, 0], [0, 0, 1], DOWN, 200);
-  S.push(surface(Object.assign({ mat: "ceiling", U: W, V: D, t: 7, geo, kind: "ceiling", rho: PLASTER_RGB,
+    [[[wx0, wz0], [wx0, wz1], [wx1, wz1], [wx1, wz0]]], O, [1, 0, 0], [0, 0, 1], DOWN, PLASTER_TILE);
+  S.push(surface(Object.assign({ mat: "ceiling", U: W, V: D, t: 7, geo, kind: "ceiling", rho: CEILING_RGB,
+    cutU: [wx0, wx1], cutV: [wz0, wz1], gridU: [0, wx0, wx1, W], gridV: [0, wz0, wz1, D],
     inside: (u, v) => !(u > wx0 && u < wx1 && v > wz0 && v < wz1) },
     planeFns(O, [1, 0, 0], [0, 0, 1], DOWN))));
   // the well's four walls, rising to the glass
@@ -324,8 +345,8 @@ function buildCeiling(c, fr, S, plain, M, out) {
   ];
   wells.forEach((w) => {
     const g = new Geo();
-    planeMesh(g, [[0, 0], [w.len, 0], [w.len, H2], [0, H2]], null, w.O, w.a, UP, w.n, 200);
-    S.push(surface(Object.assign({ mat: "ceiling", U: w.len, V: H2, t: 7, geo: g, kind: "well", rho: PLASTER_RGB },
+    planeMesh(g, [[0, 0], [w.len, 0], [w.len, H2], [0, H2]], null, w.O, w.a, UP, w.n, PLASTER_TILE);
+    S.push(surface(Object.assign({ mat: "ceiling", U: w.len, V: H2, t: 7, geo: g, kind: "well", rho: CEILING_RGB },
       planeFns(w.O, w.a, UP, w.n))));
     // the LED line at the well's mouth
     const led = new Geo();
@@ -361,143 +382,292 @@ function buildCeiling(c, fr, S, plain, M, out) {
   });
 }
 
+/* ------------------------------------------------------------- stonework
+
+   The limestone is cut from blocks: every stone shows its own place in the
+   quarry (a different piece of the texture) and its own slight tone, so a
+   surround reads as laid, not wrapped. */
+function rand(seed) {
+  let x = Math.sin(seed * 127.1 + 311.7) * 43758.5453;
+  return () => { x = Math.sin(x * 12.9898 + 78.233) * 43758.5453; return x - Math.floor(x); };
+}
+const seedOf = (p) => Math.round(p[0]) * 0.013 + Math.round(p[1]) * 0.71 + Math.round(p[2]) * 0.0377;
+/* Texture place and tone for each stone of a run. */
+function stones(seed) {
+  const r = rand(seed), list = [];
+  for (let k = 0; k < 8; k++) list.push({ x: r(), y: r(), t: 0.95 + 0.09 * r(), w: 0.985 + 0.03 * r() });
+  return {
+    uv: (a, b, k) => [a / STONE_TILE + list[k & 7].x, b / STONE_TILE + list[k & 7].y],
+    tint: (k) => { const q = list[k & 7]; return [q.t * q.w, q.t, q.t / q.w]; },
+  };
+}
+
+/* Is there another lit place through this door, or something shut? */
+const opensOn = (d) => !d.closed && d.kind !== "front";
+
 /* -------------------------------------------------------------- doorways
 
    The reveal of an opening through the wall's thickness: two jambs, the
-   arch's intrados (or a flat soffit), and the floor across it. Built by the
+   arch's intrados (or a flat lintel), and the floor across it. Built by the
    room the door belongs to (for a passage, the room it leads out of); depth
    runs from this room's face (0) back through the wall (T). */
-function buildReveal(w, d, T, S, out) {
+function buildReveal(w, d, T, S, plain) {
   const back = mul(w.n, -1);
   const l = d.uc - d.ow / 2, r = d.uc + d.ow / 2;
   const mat = d.stone ? "stone" : "plaster";
   const rr = d.ow / 2, hj = d.arch ? d.oh - rr : d.oh;
-  const jamb = (u, nrm) => {
+  const open = opensOn(d);
+  const special = (reveal) => ({ reveal, w, d, T, door: d, open });
+  const seed = seedOf(comb(w.O, w.a, d.uc, UP, 0));
+  const jamb = (u, nrm, side) => {
     const O = comb(w.O, w.a, u, [0, 0, 0], 0);
     const g = new Geo();
-    // param: u' = depth (0..T), v = height
-    planeMesh(g, [[0, 0], [T, 0], [T, hj], [0, hj]], null, O, back, UP, nrm, 120);
-    S.push(surface(Object.assign({ mat, U: T, V: hj, t: 4, geo: g, kind: "reveal", patch: false,
-      special: { reveal: "jamb", w, u: u, T } }, planeFns(O, back, UP, nrm))));
+    g.tinted = true;
+    // param: u' = depth (0..T), v = height; the same courses as the jamb of
+    // the architrave in front
+    const st = stones(seed + side);
+    const course = (v0, v1, st, k, out) => {
+      const q = [[0, v0], [T, v0], [T, v1], [0, v1]].map(([a, v]) =>
+        g.v(add(comb(O, back, a, UP, v), mul(nrm, out)), nrm, st.uv(a, v, k), [a, v], st.tint(k)));
+      g.quad(q[0], q[1], q[2], q[3]);
+    };
+    const cs = d.stone ? [BASE_H].concat(jambCourses(seed + side, hj), [hj]) : [0, hj];
+    for (let k = 0; k < cs.length - 1; k++) course(cs[k], cs[k + 1], st, k, 0);
+    if (d.stone) {
+      // the base of the surround, turning in and running through, and its slope
+      const bs = stones(seed + side + BASE_STONE);
+      course(0, BASE_H, bs, 0, BASE_E);
+      const W = comb(O, UP, BASE_H, nrm, BASE_E), up = norm(sub(UP, nrm)), n = norm(add(UP, nrm)), V = BASE_E * Math.SQRT2;
+      const wash = new Geo();
+      wash.tinted = true;
+      const q = [[0, 0], [T, 0], [T, V], [0, V]].map(([a, v]) =>
+        wash.v(comb(W, back, a, up, v), n, bs.uv(a, BASE_H + v, 0), [a, v], mul(bs.tint(0), WASH_TONE)));
+      wash.quad(q[0], q[1], q[2], q[3]);
+      S.push(surface(Object.assign({ mat, U: T, V, tu: 2.5, tv: 1, geo: wash, kind: "reveal", patch: false,
+        special: Object.assign(special("jamb"), { slight: true }) }, planeFns(W, back, up, n))));
+    }
+    footShade(plain, add(O, mul(nrm, d.stone ? BASE_E : 0)), back, nrm, T, 6);
+    S.push(surface(Object.assign({ mat, U: T, V: hj, tu: 2.5, tv: 6, geo: g, kind: "reveal", patch: false,
+      special: special("jamb") }, planeFns(O, back, UP, nrm))));
   };
-  jamb(l, w.a);
-  jamb(r, mul(w.a, -1));
+  jamb(l, w.a, 1);
+  jamb(r, mul(w.a, -1), 2);
+  const st = stones(seed + 3);
   if (d.arch) {
     // intrados: param u' = depth, v = arc length from the right springing
     const n = 32;
     const g = new Geo();
+    g.tinted = true;
     const ids = [];
     for (let k = 0; k <= n; k++) {
       const th = (k / n) * Math.PI;
       const pu = d.uc + rr * Math.cos(th), pv = hj + rr * Math.sin(th);
       const nrm = norm(add(mul(w.a, -Math.cos(th)), mul(UP, -Math.sin(th))));
       const base = comb(w.O, w.a, pu, UP, pv);
-      ids.push([g.v(base, nrm, [0, th * rr / 120], [0, th * rr]),
-                g.v(add(base, mul(back, T)), nrm, [T / 120, th * rr / 120], [T, th * rr])]);
+      ids.push([g.v(base, nrm, st.uv(0, th * rr, 0), [0, th * rr]),
+                g.v(add(base, mul(back, T)), nrm, st.uv(T, th * rr, 0), [T, th * rr])]);
     }
     for (let k = 0; k < n; k++) g.quad(ids[k][0], ids[k][1], ids[k + 1][1], ids[k + 1][0]);
     S.push(surface({
-      mat, U: T, V: Math.PI * rr, t: 4, geo: g, kind: "reveal", patch: false,
-      special: { reveal: "intrados", w, u: d.uc, T },
+      mat, U: T, V: Math.PI * rr, t: 4, geo: g, kind: "reveal", patch: false, special: special("jamb"),
       P: (u, v) => { const th = v / rr; return add(comb(w.O, w.a, d.uc + rr * Math.cos(th), UP, hj + rr * Math.sin(th)), mul(back, u)); },
       N: (u, v) => { const th = v / rr; return norm(add(mul(w.a, -Math.cos(th)), mul(UP, -Math.sin(th)))); },
     }));
   } else {
     const O = comb(w.O, w.a, l, UP, d.oh);
     const g = new Geo();
-    planeMesh(g, [[0, 0], [d.ow, 0], [d.ow, T], [0, T]], null, O, w.a, back, DOWN, 120);
-    S.push(surface(Object.assign({ mat, U: d.ow, V: T, t: 4, geo: g, kind: "reveal", patch: false,
-      special: { reveal: "soffit", w, u: d.uc, T } }, planeFns(O, w.a, back, DOWN))));
+    g.tinted = true;
+    const q = [[0, 0], [d.ow, 0], [d.ow, T], [0, T]].map(([a, b]) =>
+      g.v(comb(O, w.a, a, back, b), DOWN, st.uv(a, b, 0), [a, b], st.tint(0)));
+    g.quad(q[0], q[1], q[2], q[3]);
+    S.push(surface(Object.assign({ mat, U: d.ow, V: T, tu: 6, tv: 2.5, geo: g, kind: "reveal", patch: false,
+      special: special("soffit") }, planeFns(O, w.a, back, DOWN))));
   }
-  // the floor through the opening
-  const O = comb(w.O, w.a, l, UP, 0.05);
+  // the floor through the opening: the same boards, running on
+  const O = comb(w.O, w.a, l, UP, 0);
   const g = new Geo();
-  const quad = [[0, 0], [d.ow, 0], [d.ow, T], [0, T]];
-  const ids = quad.map(([u, v]) => {
-    const p = add(comb(O, w.a, u, [0, 0, 0], 0), mul(back, v));
-    return g.v(p, UP, [p[0] / FLOOR_TILE_REF.v, p[2] / FLOOR_TILE_REF.v], [u, v]);
-  });
+  const ids = [[0, 0], [d.ow, 0], [d.ow, T], [0, T]].map(([u, v]) =>
+    g.v(comb(O, w.a, u, back, v), UP, [0, 0], [u, v]));
   g.quad(ids[0], ids[1], ids[2], ids[3]);
-  S.push(surface(Object.assign({ mat: "floor", U: d.ow, V: T, t: 5, geo: g, kind: "reveal", patch: false,
-    special: { reveal: "floor", w, u: d.uc, T } }, planeFns(O, w.a, back, UP))));
-}
-export const FLOOR_TILE_REF = { v: 336 };
-
-/* The limestone surround of a rectangular door: a flat band proud of the
-   wall with a small step at its inner edge, and its returns. It borrows the
-   wall's light (DERIVED), tinted by which way each face turns. */
-function buildSurround(w, d, wallSurf, derived) {
-  const g = new Geo();
-  g.tinted = true;
-  const l = d.uc - d.ow / 2, r = d.uc + d.ow / 2, top = d.oh;
-  const P = (u, v, depth) => comb(w.O, w.a, u, UP, v, w.n, depth);
-  const face = (u0, v0, u1, v1, depth, tint) => {
-    const q = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].map(([u, v]) =>
-      g.v(P(u, v, depth), w.n, [u / 120, v / 120], [u, v], tint));
-    g.quad(q[0], q[1], q[2], q[3]);
-  };
-  const ret = (pa, pb, nrm, d0, d1, tint) => {
-    // a strip from depth d0 to d1 along the edge pa→pb (each [u, v])
-    const q = [[pa, d0], [pb, d0], [pb, d1], [pa, d1]].map(([p, dd]) =>
-      g.v(P(p[0], p[1], dd), nrm, [(p[0] + p[1]) / 120, dd / 120], [p[0], p[1]], tint));
-    g.quad(q[0], q[1], q[2], q[3]);
-  };
-  const W = STONE_W, SP = STONE_P, ST = 2.2;  // ST: the inner step's width
-  const ol = l - W, or = r + W, ot = top + W;
-  const T1 = [1, 1, 1];
-  // outer band (full proud) and the inner fillet (a step back)
-  face(ol, 0, l - ST, ot, SP, T1);
-  face(r + ST, 0, or, ot, SP, T1);
-  face(l - ST, top + ST, r + ST, ot, SP, T1);
-  face(l - ST, 0, l, top + ST, SP - 1.4, [0.93, 0.93, 0.93]);
-  face(r, 0, r + ST, top + ST, SP - 1.4, [0.93, 0.93, 0.93]);
-  face(l, top, r, top + ST, SP - 1.4, [0.93, 0.93, 0.93]);
-  // returns: outer edges back to the wall, and the step's riser
-  ret([ol, 0], [ol, ot], mul(w.a, -1), 0, SP, [0.82, 0.82, 0.82]);
-  ret([or, 0], [or, ot], w.a, 0, SP, [0.82, 0.82, 0.82]);
-  ret([ol, ot], [or, ot], UP, 0, SP, [1.08, 1.08, 1.08]);
-  ret([l - ST, 0], [l - ST, top + ST], w.a, SP - 1.4, SP, [0.8, 0.8, 0.8]);
-  ret([r + ST, 0], [r + ST, top + ST], mul(w.a, -1), SP - 1.4, SP, [0.8, 0.8, 0.8]);
-  ret([l - ST, top + ST], [r + ST, top + ST], DOWN, SP - 1.4, SP, [0.62, 0.62, 0.62]);
-  // the step's inner riser runs down into the reveal's face
-  ret([l, 0], [l, top], w.a, 0, SP - 1.4, [0.78, 0.78, 0.78]);
-  ret([r, 0], [r, top], mul(w.a, -1), 0, SP - 1.4, [0.78, 0.78, 0.78]);
-  ret([l, top], [r, top], DOWN, 0, SP - 1.4, [0.6, 0.6, 0.6]);
-  derived.push({ mat: "stone", geo: g, ref: wallSurf });
+  S.push(surface(Object.assign({ mat: "floor", U: d.ow, V: T, t: 3, geo: g, kind: "reveal", patch: false,
+    special: special("floor") }, planeFns(O, w.a, back, UP))));
 }
 
-/* The oak skirting along a wall, broken at its doors; it borrows the wall's
-   light at its own height. */
-function buildSkirting(w, wallSurf, derived) {
+/* The heights at which a jamb's stones meet, above its base. */
+const BASE_H = 15, BASE_E = 0.9;      // the base's height, and how far it stands out all round
+const BASE_STONE = 7.7;               // its own stone, the same on every face of it
+function jambCourses(seed, top) {
+  const r = rand(seed * 3.7 + 1.3), a = 27 + (top - 27) * (0.33 + 0.07 * r());
+  return [a, a + (top - a) * (0.46 + 0.08 * r())];
+}
+
+/* The architrave: from the opening outward, an eased arris, three fasciae
+   each standing further out than the last behind a bead with a sunk quirk
+   beside it, an ogee rising to the backband, and its return to the wall. */
+const QUIRK = 0.35, BEAD = 0.75;
+const step = (c, p, up) => {
+  // from a face p proud, at c: the quirk, the bead, and the side of the next
+  // face, `up` further out
+  const c1 = c + QUIRK, c2 = c1 + 2 * BEAD, base = p + 0.45, over = [[c1, p - 0.5]];
+  for (let k = 0; k <= 10; k++) {
+    const t = Math.PI * (1 - k / 10);
+    over.push([c1 + BEAD + BEAD * Math.cos(t), base + BEAD * Math.sin(t)]);
+  }
+  return [[[c, p], [c, p - 0.5]], [[c, p - 0.5], [c1, p - 0.5]], over, [[c2, base], [c2, p + up]]];
+};
+const ARCHITRAVE = profile([
+  [[0, 0], [0, 1.8]],
+  [[0, 1.8], [0.45, 2.25]],
+  [[0.45, 2.25], [5.65, 2.25]],
+  ...step(5.65, 2.25, 1.75),
+  [[7.5, 4.0], [12.55, 4.0]],
+  ...step(12.55, 4.0, 1.8),
+  [[14.4, 5.8], [17.4, 5.8]],
+  join(cavetto(17.4, 5.8, 19.2, 7.2, 6), ovolo(19.2, 7.2, 21.0, 9.2, 6)),
+  [[21.0, 9.2], [21.0, 9.8]],
+  [[21.0, 9.8], [23.6, 9.8]],
+  [[23.6, 9.8], [24, 9.4]],
+  [[24, 9.4], [24, 0]],
+], 0.9);
+const TRIM_P = 9.8;          // how proud the backband stands
+
+/* What each side of it stands on: a low base of the same stone that keeps a
+   finger's breadth outside the trim all the way round, step for step, and
+   turns with it into the opening. Its top is cut to a slope, a wash, that
+   dies into the trim, so there is no ledge anywhere, only an edge that
+   catches the light. BASE_PLAN is its outline looked down on, from inside the
+   opening round to the wall. */
+const BASE_PLAN = [[-BASE_E, 0], [-BASE_E, 2.25 + BASE_E], [5.65, 2.25 + BASE_E], [5.65, 4 + BASE_E], [12.55, 4 + BASE_E],
+  [12.55, 5.8 + BASE_E], [17.2, 5.8 + BASE_E], [20.5, TRIM_P + BASE_E], [STONE_W + BASE_E, TRIM_P + BASE_E], [STONE_W + BASE_E, 0]];
+const WASH_TONE = 0.83;               // a sawn slope, where dust settles: duller than the faces
+const [BASE, WASHES, BASE_EDGES] = (() => {
+  const Q = BASE_PLAN, last = Q.length - 1, dot = (a, b) => a[0] * b[0] + a[1] * b[1];
+  const edges = Q.slice(1).map((q, k) => {
+    const dc = q[0] - Q[k][0], dp = q[1] - Q[k][1], l = Math.hypot(dc, dp);
+    return { d: [dc / l, dp / l], n: [-dp / l, dc / l], len: l, a: Q[k], b: q };
+  });
+  // the upright faces, the corners that stand out eased
+  const EASE = 0.3, strips = [];
+  const stands = (k) => k > 0 && k < last && edges[k - 1].d[0] * edges[k].d[1] - edges[k - 1].d[1] * edges[k].d[0] < -0.5;
+  const inset = (k, d, s) => (stands(k) ? [Q[k][0] + d[0] * EASE * s, Q[k][1] + d[1] * EASE * s] : Q[k]);
+  edges.forEach((e, k) => {
+    const from = inset(k, e.d, 1), to = inset(k + 1, e.d, -1);
+    strips.push([from, to]);
+    if (stands(k + 1)) strips.push([to, inset(k + 1, edges[k + 1].d, 1)]);
+  });
+  // the slope over each, mitred with its neighbours'; it runs on in, out of
+  // sight, to the bottom of the deepest quirk
+  const IN = 3.2;
+  const mitre = (k) => {
+    if (k === 0 || k === last) return [0, 0];
+    const p = edges[k - 1].n, q = edges[k].n, f = -1 / (1 + dot(p, q));
+    return [(p[0] + q[0]) * f, (p[1] + q[1]) * f];
+  };
+  const washes = edges.map((e, k) => {
+    const out = dot(e.a, e.n), s0 = dot(e.a, e.d), s1 = dot(e.b, e.d), m0 = dot(mitre(k), e.d), m1 = dot(mitre(k + 1), e.d);
+    // those that face one way share their light: one span for them all
+    const like = edges.filter((o) => dot(o.d, e.d) > 0.999), along = like.flatMap((o) => [dot(o.a, e.d), dot(o.b, e.d)]);
+    return { d: e.d, n: e.n, span: [Math.min(...along), Math.max(...along)],
+      probe: [BASE_H + 1, 1 + Math.max(...like.map((o) => dot(o.a, e.n)))],
+      prof: profile([[[BASE_H, out], [BASE_H + IN, out - IN]]], 1.7, [[BASE_H + 90, out - BASE_E]]),
+      s0: (c) => s0 + m0 * (c - BASE_H), s1: (c) => s1 + m1 * (c - BASE_H) };
+  });
+  return [profile(strips, 2.2), washes, edges];
+})();
+
+function buildSurround(w, d, S, plain) {
+  const l = d.uc - d.ow / 2, r = d.uc + d.ow / 2, N = w.n;
+  const seed = seedOf(comb(w.O, w.a, d.uc, UP, 0));
+  const probe = [STONE_W * 0.5, 6.5];
+  [[l, mul(w.a, -1), 1], [r, w.a, 2]].forEach(([u, C, side]) => {
+    const O = comb(w.O, w.a, u, UP, 0), st = stones(seed + side + 0.31);
+    runMoulding(S, { mat: "stone", prof: ARCHITRAVE, O, R: UP, C, N, s0: () => BASE_H, s1: (c) => d.oh + c,
+      joints: jambCourses(seed + side, d.oh), uv: st.uv, tint: st.tint, probe, rho: STONE_RGB });
+    // what it stands on
+    const bs = stones(seed + side + BASE_STONE), shared = new Map();
+    runMoulding(S, { mat: "stone", prof: BASE, O, R: UP, C, N, s0: () => 0, s1: () => BASE_H,
+      uv: bs.uv, tint: bs.tint, probe: [STONE_W / 2, TRIM_P + BASE_E + 1], rho: STONE_RGB, tu: 5 });
+    const way = ([c, p]) => add(mul(C, c), mul(N, p));
+    WASHES.forEach((e) => {
+      const like = e.span.join();
+      if (!shared.has(like)) shared.set(like, { span: e.span });
+      runMoulding(S, { mat: "stone", prof: e.prof, O, R: way(e.d), C: UP, N: way(e.n),
+        s0: e.s0, s1: e.s1, share: shared.get(like), uv: bs.uv, tint: (k) => mul(bs.tint(k), WASH_TONE), probe: e.probe, rho: STONE_RGB });
+    });
+    // and how that sits on the boards, step by step
+    BASE_EDGES.forEach((e) => {
+      if (e.n[1] > 0.1) footShade(plain, comb(O, C, e.a[0], N, e.a[1]), way(e.d), way(e.n), e.len, 0.96 * e.a[1]);
+    });
+  });
+  const O = comb(w.O, w.a, l, UP, d.oh), st = stones(seed + 3.31);
+  runMoulding(S, { mat: "stone", prof: ARCHITRAVE, O, R: w.a, C: UP, N, s0: (c) => -c, s1: (c) => d.ow + c,
+    uv: st.uv, tint: st.tint, probe, rho: STONE_RGB });
+}
+/* What a door's trim is to the wall it stands on: three bars in the lamps'
+   way, and one broad shape dimming the wall beside it. */
+function trimBoxes(d) {
+  const l = d.uc - d.ow / 2, r = d.uc + d.ow / 2, W = STONE_W, h = TRIM_P;
+  return [{ u0: l - W, u1: l, v0: -5, v1: d.oh + W, h }, { u0: r, u1: r + W, v0: -5, v1: d.oh + W, h },
+          { u0: l - W, u1: r + W, v0: d.oh, v1: d.oh + W, h }];
+}
+const trimNear = (d) => ({ u0: d.uc - d.ow / 2 - STONE_W, u1: d.uc + d.ow / 2 + STONE_W, v0: -80, v1: d.oh + STONE_W, h: TRIM_P, rho: 0.45 });
+
+/* The cornice at the springing: a cove under a plain corona, and on its
+   ledge, out of sight from the floor, the strip that lights the vault. */
+const CORNICE_H = 13, CORNICE_P = 8.6;
+const CORNICE = profile([
+  [[0, 0], [0, 1.0]],
+  [[0, 1.0], [1.4, 1.0]],
+  cavetto(1.4, 1.0, 5.9, 6.3, 7),
+  [[5.9, 6.3], [6.4, 6.3]],
+  [[6.4, 6.3], [6.4, 7.4]],
+  [[6.4, 7.4], [10.6, 7.4]],
+  ovolo(10.6, 7.4, 11.5, CORNICE_P, 4),
+  [[11.5, CORNICE_P], [CORNICE_H, CORNICE_P]],
+], 0.9);
+function buildCornice(w, yTop, S, plain) {
+  const O = comb(w.O, w.a, 0, UP, yTop - CORNICE_H);
+  runMoulding(S, { mat: "trim", prof: CORNICE, O, R: w.a, C: UP, N: w.n, s0: (c, p) => p, s1: (c, p) => w.len - p,
+    probe: [CORNICE_H * 0.4, CORNICE_P + 1.5], rho: CEILING_RGB, bounce: 0.7, tu: 14 });
+  // its ledge, closed off; nobody stands high enough to see it
   const g = new Geo();
-  g.tinted = true;
+  const q = [[0, 0], [w.len, 0], [w.len - CORNICE_P, CORNICE_P], [CORNICE_P, CORNICE_P]].map(([u, p]) =>
+    g.v(comb(w.O, w.a, u, UP, yTop, w.n, p), UP, [0, 0]));
+  g.quad(q[0], q[1], q[2], q[3]);
+  plain.push({ mat: "metalWhite", geo: g });
+}
+
+/* The oak skirting along a wall, broken at its doors: a flat board with its
+   top edge rounded over, the grain running along it. */
+export const SKIRT_H = 9;
+const SKIRT_P = 1.7;
+const SKIRTING = profile([
+  [[0, SKIRT_P], [SKIRT_H - 1.1, SKIRT_P]],
+  ovolo(SKIRT_H, 0.35, SKIRT_H - 1.1, SKIRT_P, 4).reverse(),
+  [[SKIRT_H, 0.35], [SKIRT_H, 0]],
+], 2.2);
+export function buildSkirting(w, S, plain) {
+  const [e0, e1] = w.ends || [1, 1];       // its ends turn inside corners, or (-1) outside ones
   const gaps = w.doors.map((d) => {
-    const pad = d.stone ? STONE_W : 0;
+    const pad = d.stone ? STONE_W + BASE_E - 0.3 : 0;
     return [d.uc - d.ow / 2 - pad, d.uc + d.ow / 2 + pad];
   }).sort((p, q) => p[0] - q[0]);
   const runs = [];
   let u = 0;
   gaps.forEach(([g0, g1]) => { if (g0 > u) runs.push([u, g0]); u = Math.max(u, g1); });
   if (u < w.len) runs.push([u, w.len]);
-  const P = (uu, v, d) => comb(w.O, w.a, uu, UP, v, w.n, d);
-  runs.forEach(([u0, u1]) => {
-    if (u1 - u0 < 1) return;
-    const front = [[u0, 0], [u1, 0], [u1, SKIRT_H], [u0, SKIRT_H]].map(([uu, v]) =>
-      g.v(P(uu, v, SKIRT_T), w.n, [uu / 240, v / 60], [uu, Math.max(v, 3)], [0.9, 0.9, 0.9]));
-    g.quad(front[0], front[1], front[2], front[3]);
-    const top = [[u0, 0], [u1, 0], [u1, SKIRT_T], [u0, SKIRT_T]].map(([uu, dd]) =>
-      g.v(P(uu, SKIRT_H, dd), UP, [uu / 240, 0.2], [uu, SKIRT_H + 1], [1.12, 1.12, 1.12]));
-    g.quad(top[0], top[1], top[2], top[3]);
-    // ends, where a run stops at a door
-    [[u0, -1], [u1, 1]].forEach(([uu, s]) => {
-      if (uu <= 0.5 || uu >= w.len - 0.5) return;
-      const nrm = mul(w.a, s);
-      const q = [[0, 0], [SKIRT_T, 0], [SKIRT_T, SKIRT_H], [0, SKIRT_H]].map(([dd, v]) =>
-        g.v(P(uu, v, dd), nrm, [dd / 60, v / 60], [uu, Math.max(v, 3)], [0.8, 0.8, 0.8]));
-      g.quad(q[0], q[1], q[2], q[3]);
-    });
+  runs.forEach(([u0, u1], k) => {
+    if (plain) footShade(plain, comb(w.O, w.a, u0, w.n, SKIRT_P), w.a, w.n, u1 - u0, 8);
+    const r = rand(seedOf(w.O) + k * 3.1 + w.a[0] * 1.7 + w.a[2] * 2.9), at = [r(), r(), r(), r(), r(), r(), r(), r()];
+    const joints = [];
+    for (let x = u0 + 150 + 90 * r(); x < u1 - 60; x += 220 + 20 * r()) joints.push(x);
+    runMoulding(S, { mat: "oak", prof: SKIRTING, O: w.O, R: w.a, C: UP, N: w.n,
+      s0: (c, p) => (u0 <= 0.01 ? p * e0 : u0), s1: (c, p) => (u1 >= w.len - 0.01 ? w.len - p * e1 : u1), joints,
+      // each length from one stave of the texture
+      uv: (s, v, b) => [(v + 0.2) / OAK_TILE[0] + Math.floor(at[b & 7] * STAVES) / STAVES, s / OAK_TILE[1] + at[(b + 3) & 7]],
+      tint: (b) => { const t = 0.82 + 0.1 * at[(b + 5) & 7]; return [t, 0.97 * t, 0.98 * t]; },
+      probe: [SKIRT_H * 0.55, SKIRT_P + 1], rho: OAK_RGB, bounce: 0.3, tu: 12 });
   });
-  if (!g.empty) derived.push({ mat: "oak", geo: g, ref: wallSurf });
 }
 
 /* ------------------------------------------------------------ the frames
@@ -521,15 +691,17 @@ const PROFILES = [
    of the picture, the corners keep their carving at its own scale, the long
    runs stretch. The moulding underneath gives it depth and silhouette, and
    its light comes from a small baked plane of its own (the spotlight's pool
-   where the frame stands), tinted per facet by which way the facet turns. */
-const FRAME_PNG = [
-  { W: 1332, H: 459, t: 62, r: 64, b: 62, l: 66 },
-  { W: 647, H: 807, t: 114, r: 111, b: 110, l: 113 },
-];
+   where the frame stands), of which bake.js then gives each facet its share:
+   by which way the facet turns and what its neighbours hide from it. */
 
 function buildFrame(C, a, n, cw, ch, style) {
   const geo = new Geo();
   geo.tinted = true;
+  const span = {};
+  geo.tintFacet = (side, k, t) => {
+    const [from, to] = span[side + "/" + k];
+    for (let v = from; v < to; v++) { geo.c[3 * v] = t[0]; geo.c[3 * v + 1] = t[1]; geo.c[3 * v + 2] = t[2]; }
+  };
   const prof = PROFILES[style % PROFILES.length];
   const png = FRAME_PNG[style % FRAME_PNG.length];
   const F = FRAME_W;
@@ -567,141 +739,186 @@ function buildFrame(C, a, n, cw, ch, style) {
       default: return [png.l - f * png.l, run(png.t, png.H - png.b, 0, png.t, png.b)];
     }
   };
-  sides.forEach((s) => {
+  sides.forEach((s, si) => {
     for (let k = 0; k < prof.length - 1; k++) {
+      const first = geo.count;
       const [o0, d0] = prof[k], [o1, d1] = prof[k + 1];
       const nn = segN[k];
       const nw = norm(add(mul(s.out, nn[0]), mul(n, nn[1])));
-      // facets turned up to the lamps read brighter, turned down darker
-      const tv = Math.max(0.5, Math.min(1.22, 0.92 + 0.3 * nw[1] + 0.08 * dot(nw, n)));
-      const tint = [tv, tv, tv];
       const c0 = add(C, mul(s.out, s.perp + o0)), c1 = add(C, mul(s.out, s.perp + o1));
       // three spans along the side, so the corners map as corners
       const cuts0 = [-(s.half + o0), -s.half, s.half, s.half + o0];
       const cuts1 = [-(s.half + o1), -s.half, s.half, s.half + o1];
-      // the moulding's outer side has no strip of its own in the picture:
-      // it takes the gilt band just inside the outer edge, read by depth
-      const side = Math.abs(o1 - o0) < 1e-6;
+      // the moulding's outer side has no strip of its own in the picture: it
+      // takes the plain gilding of the cove, read by depth, and keeps clear of
+      // the corners and their carving
+      const side = Math.abs(o1 - o0) < 1e-6, clear = side ? 0.95 * s.half / (s.half + o1) : 1;
       const row = (cc, depth, cuts, oc) => cuts.map((al) => {
         const p = add(add(cc, mul(s.dir, al)), mul(n, depth));
-        const [px, py] = pngXY(s, al, side ? F * (0.97 - 0.2 * depth / 7) : oc);
+        const [px, py] = pngXY(s, al * clear, side ? F * (0.7 - 0.34 * depth / 6) : oc);
         const lu = (p[0] - C[0]) * a[0] + (p[2] - C[2]) * a[2] - ox;
         const lv = p[1] - C[1] - oy;
-        return geo.v(p, nw, [px / png.W, 1 - py / png.H], [lu, lv], tint);
+        return geo.v(p, nw, [px / png.W, 1 - py / png.H], [lu, lv]);
       });
       const r0 = row(c0, d0, cuts0, o0), r1 = row(c1, d1, cuts1, o1);
       for (let j = 0; j < 3; j++) {
         if (j !== 1 && o0 === 0 && o1 === 0) continue;
         geo.quad(r0[j], r0[j + 1], r1[j + 1], r1[j]);
       }
+      span[si + "/" + k] = [first, geo.count];
     }
   });
   // its light: a plane the size of the frame, a few centimetres proud
   const O = comb(C, a, ox, UP, oy, n, 4);
-  const surf = surface(Object.assign({ mat: "frameLight", U: cw + 2 * F, V: ch + 2 * F, t: 3,
+  const surf = surface(Object.assign({ mat: "frameLight", U: cw + 2 * F, V: ch + 2 * F, t: 5,
     geo: null, kind: "frame", rho: [0.4, 0.3, 0.15], patch: false },
     planeFns(O, a, UP, n)));
-  return { geo, surf };
+  const facets = segN.map(([nc, np], k) => {
+    const c = (prof[k][0] + prof[k + 1][0]) / 2, p = (prof[k][1] + prof[k + 1][1]) / 2;
+    return Object.assign({ nc, np }, horizon(prof, c, p, nc, np));
+  });
+  return { geo, surf, facets: { geo, n, facets,
+    sides: sides.map((s) => ({ out: s.out, at: add(add(C, mul(s.out, s.perp + F / 2)), mul(n, 5)) })) } };
+}
+
+/* The shade a small thing fixed to a wall throws round itself: hw×hh cm each
+   way from (u, v), its face `deep` cm proud. The light falls from above, so
+   the shade hangs a little below. */
+function castShade(plain, w, u, v, hw, hh, deep, dark, off) {
+  const blur = 0.45 + 0.4 * deep, out = 2.4 * blur, y = v - 0.45 * deep;
+  const g = new Geo();
+  g.tinted = true;
+  const q = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([s, t]) => {
+    const x = s * (hw + out), z = t * (hh + out);
+    return g.v(comb(w.O, w.a, u + x, UP, y + z, w.n, off == null ? 0.1 : off), w.n, [x / blur, z / blur], null, [hw / blur, hh / blur, dark]);
+  });
+  g.quad(q[0], q[1], q[2], q[3]);
+  plain.push({ mat: "shade", geo: g });
+}
+/* The same on the floor, round the foot of what stands on it: the dark that
+   gathers where two things meet and, closest in, the hairline between them.
+   The foot's front runs from O along R for `len`; it reaches `deep` back from
+   there, away from N. */
+const CLOSE = [[3, 0.38], [0.2, 0.4]];             // how far each spreads, and how dark
+function footShade(plain, O, R, N, len, deep) {
+  const g = new Geo();
+  g.tinted = true;
+  CLOSE.forEach(([blur, dark], k) => {
+    const out = 2.4 * blur, hu = len / 2, hp = deep / 2;
+    const q = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([s, t]) => {
+      const x = s * (hu + out), z = t * (hp + out);
+      return g.v(add(comb(O, R, hu + x, N, z - hp), [0, 0.04 + 0.02 * k, 0]), UP, [x / blur, z / blur], null, [hu / blur, hp / blur, dark]);
+    });
+    g.quad(q[0], q[1], q[2], q[3]);
+  });
+  plain.push({ mat: "shade", geo: g });
 }
 
 /* ------------------------------------------------------------- the room */
 
 export function buildRoom(room, opts) {
-  FLOOR_TILE_REF.v = opts.floorTile;
   const fr = roomFrame(room);
   const c = chooseCeiling(room, fr);
   const wallRGB = room.color ? hexToLinear(room.color) : PLASTER_RGB;
-  const S = [], derived = [], plain = [];
-  const out = { lights: [], emitters: [], openings: [], picks: [], signs: [], arts: [], extents: [] };
+  const S = [], plain = [];
+  const out = { lights: [], emitters: [], openings: [], picks: [], signs: [], arts: [], halls: [] };
+  // where the wall ends and the vault's lunettes begin; under a flat ceiling
+  // the cornice runs a little below it instead, washing its edge
+  const flat = c.type === "skylight";
+  const yC = flat ? c.Hc - 40 : c.Hs;
 
   /* ---- walls ---- */
   const wallSurf = {};
   Object.values(fr.walls).forEach((w) => {
-    const top = (u) => {
-      const p = comb(w.O, w.a, u, w.n, 1);
-      return ceilingY(c, p[0], p[2]);
-    };
-    w.top = top;
-    const contour = wallContour(w, (u) => top(u) + 3);
+    w.top = (u) => { const p = comb(w.O, w.a, u, w.n, 1); return ceilingY(c, p[0], p[2]); };
     const g = new Geo();
-    // A painted room is painted up to the springing line; the lunettes
-    // above it stay white with the vault, as a palace's would.
-    const painted = !!room.color && c.type !== "skylight";
-    const upper = [];
-    if (painted) {
-      planeMesh(g, clipV(contour, c.Hs, "below"), null, w.O, w.a, UP, w.n, 200);
-      // each arch of the wall's top above the springing line, as its own piece
-      let run = null;
-      const n = Math.max(2, Math.ceil(w.len / 4));
-      for (let k = 0; k <= n; k++) {
-        const u = (k / n) * w.len, hgt = top(u) + 3;
-        if (hgt > c.Hs + 0.5) { if (!run) run = []; run.push([u, hgt]); }
-        if ((hgt <= c.Hs + 0.5 || k === n) && run) {
-          if (run.length > 1) upper.push([[run[0][0], c.Hs]].concat(run, [[run[run.length - 1][0], c.Hs]]));
-          run = null;
-        }
-      }
-    } else {
-      planeMesh(g, contour, null, w.O, w.a, UP, w.n, 200);
-    }
-    let vmax = 0;
-    for (let k = 0; k <= 40; k++) vmax = Math.max(vmax, top((k / 40) * w.len));
+    planeMesh(g, wallContour(w, yC), null, w.O, w.a, UP, w.n, PLASTER_TILE);
     const s = surface(Object.assign({
-      mat: "plaster", U: w.len, V: vmax, t: opts.texel, geo: g, kind: "wall", wall: w,
-      rho: wallRGB,
-      inside: (u, v) => v <= top(u) && !inDoor(w, u, v),
-      occ: [],
-      rhoHigh: painted ? { v: c.Hs, rho: PLASTER_RGB } : null,
+      mat: "plaster", U: w.len, V: yC, t: opts.texel, geo: g, kind: "wall", wall: w, rho: wallRGB,
+      cutU: w.doors.flatMap((d) => [d.uc - d.ow / 2, d.uc + d.ow / 2]), cutV: w.doors.map((d) => d.oh),
+      inside: (u, v) => !inDoor(w, u, v),
+      foot: { v: SKIRT_H, rho: finished(OAK_RGB) }, hung: [], boxes: w.doors.flatMap(trimBoxes),
+      near: w.doors.map(trimNear).concat([{ u0: -200, u1: w.len + 200, v0: yC - CORNICE_H, v1: yC + 200, h: CORNICE_P, rho: 0.6 }]),
     }, planeFns(w.O, w.a, UP, w.n)));
     S.push(s);
     wallSurf[w.id] = s;
-    if (upper.length) {
+    // Above the cornice the wall is the vault's: white whatever the room is
+    // painted, as a palace's would be.
+    const O = comb(w.O, w.a, 0, UP, yC);
+    const upper = (pts, V, o) => {
       const ug = new Geo();
-      ug.tinted = true;
-      upper.forEach((poly) => planeMesh(ug, poly, null, w.O, w.a, UP, w.n, 200, [1, 1, 1]));
-      derived.push({ mat: "ceiling", geo: ug, ref: s });
+      planeMesh(ug, pts, null, O, w.a, UP, w.n, PLASTER_TILE);
+      S.push(surface(Object.assign({ mat: "ceiling", U: w.len, V, t: opts.texel + 2, geo: ug, kind: "lunette", rho: CEILING_RGB },
+        o, planeFns(O, w.a, UP, w.n))));
+    };
+    if (flat) {
+      const h = c.Hc - yC;
+      upper([[0, 0], [w.len, 0], [w.len, h], [0, h]], h, {});
+    } else {
+      const arcs = archesOn(w, c);
+      if (arcs.length) {
+        // carried on behind the vault, so no seam can show between them
+        const over = 3, pts = [[0, 0], [w.len, 0]];
+        arcs.slice().reverse().forEach((a) => a.slice().reverse().forEach(([u, h]) => pts.push([u, h + over])));
+        const top = (u) => Math.max(0, w.top(u) - yC);
+        upper(pts.filter((p, k) => k === 0 || Math.hypot(p[0] - pts[k - 1][0], p[1] - pts[k - 1][1]) > 0.01), c.R + over, {
+          gridU: [0, w.len].concat(arcs.slice(1).map((a) => a[0][0])), gridV: [0],
+          side: (u, v) => top(u) - v, clampIn: (u, v) => [u, Math.min(v, Math.max(0.3, top(u) - 0.4))],
+        });
+      }
     }
-    buildSkirting(w, s, derived);
+    buildCornice(w, yC, S, plain);
+    buildSkirting(w, S, plain);
   });
 
-  /* ---- floor ---- */
+  /* ---- floor ----
+     One plane of boards, its edge broken where a doorway's floor joins it so
+     the two share their corners. */
   {
     const W = fr.x1 - fr.x0, D = fr.z1 - fr.z0;
-    const O = [fr.x0, 0, fr.z0];
+    const cutX = [0, W], cutZ = [0, D], sills = [];
+    Object.values(fr.walls).forEach((w) => w.doors.forEach((d) => {
+      const p = comb(w.O, w.a, d.uc - d.ow / 2, UP, 0), q = comb(w.O, w.a, d.uc + d.ow / 2, UP, 0);
+      const k = Math.abs(w.a[0]) > 0.5 ? 0 : 2, base = k ? fr.z0 : fr.x0;
+      const from = Math.min(p[k], q[k]) - base, to = Math.max(p[k], q[k]) - base;
+      (k ? cutZ : cutX).push(from, to);
+      sills.push({ axis: k ? "v" : "u", at: w.id === "n" || w.id === "w" ? 0 : (k ? W : D), from, to, door: d, shared: opensOn(d) });
+    }));
+    const xs = [...new Set(cutX)].sort((p, q) => p - q), zs = [...new Set(cutZ)].sort((p, q) => p - q);
     const g = new Geo();
-    const ids = [[0, 0], [W, 0], [W, D], [0, D]].map(([u, v]) =>
-      g.v([fr.x0 + u, 0, fr.z0 + v], UP, [(fr.x0 + u) / opts.floorTile, (fr.z0 + v) / opts.floorTile], [u, v]));
-    g.quad(ids[0], ids[1], ids[2], ids[3]);
-    S.push(surface(Object.assign({ mat: "floor", U: W, V: D, t: opts.texel + 1, geo: g, kind: "floor",
-      rho: FLOOR_RGB }, planeFns(O, [1, 0, 0], [0, 0, 1], UP))));
+    const ids = xs.map((x) => zs.map((z) => g.v([fr.x0 + x, 0, fr.z0 + z], UP, [0, 0], [x, z])));
+    for (let i = 0; i < xs.length - 1; i++) for (let j = 0; j < zs.length - 1; j++)
+      g.quad(ids[i][j], ids[i + 1][j], ids[i + 1][j + 1], ids[i][j + 1]);
+    S.push(surface(Object.assign({ mat: "floor", U: W, V: D, t: opts.texel + 1, geo: g, kind: "floor", sills,
+      rho: finished(FLOOR_RGB) }, planeFns([fr.x0, 0, fr.z0], [1, 0, 0], [0, 0, 1], UP))));
   }
 
   /* ---- ceiling ---- */
   buildCeiling(c, fr, S, plain, null, out);
-  S.forEach((s) => { if (!s.rho) s.rho = s.mat === "floor" ? FLOOR_RGB : wallRGB; });
 
   /* ---- doorways ---- */
   Object.values(fr.walls).forEach((w) => {
     w.doors.forEach((d) => {
       // a passage's reveal belongs to the room it leads out of
-      if (d.kind !== "entry") buildReveal(w, d, d.kind === "exit" ? REVEAL : REVEAL / 2 + 2, S, out);
-      if (d.stone) buildSurround(w, d, wallSurf[w.id], derived);
-      // what lies beyond the opening, for the light: the next room glowing
-      // through a passage, a dark stair or corridor, a closed leaf
-      const glow = d.kind === "entry" || d.kind === "exit" ? 0.62 : (d.kind === "front" ? 0.06 : 0.14);
+      if (d.kind !== "entry") buildReveal(w, d, d.kind === "exit" ? REVEAL : REVEAL / 2 + 2, S, plain);
+      if (d.stone) buildSurround(w, d, S, plain);
+      // what lies beyond the opening, for the light: the next room or a stair
+      // glowing through it, a dimmer passage, dark leaves
+      const glow = !opensOn(d) ? 0.08 : d.kind === "pass" ? 0.3 : 0.5;
       const l = d.uc - d.ow / 2, r = d.uc + d.ow / 2;
       out.openings.push({
         pts: [comb(w.O, w.a, l, UP, 0), comb(w.O, w.a, r, UP, 0),
               comb(w.O, w.a, r, UP, d.oh), comb(w.O, w.a, l, UP, d.oh)],
         n: w.n, L: [glow, glow * 0.97, glow * 0.92], w: w, d: d,
       });
-      buildDoorFill(w, d, room, plain, out);
+      buildDoorFill(w, d, room, S, plain, out);
       // exit signs over the ways back toward the entrance (and the front door)
       if (d.kind === "entry" || d.kind === "front" || d.kind === "stairup" || d.kind === "stairdown") {
-        // close over a surround, so it still fits under the lowest springing
-        const sy = d.oh + (d.stone ? STONE_W + 16 : 26);
-        if (sy + 12 < w.top(d.uc)) {
+        // between the surround and the cornice
+        const foot = d.oh + (d.stone ? STONE_W : 0), sy = Math.min(foot + 16, yC - CORNICE_H - 11.5);
+        if (sy - 9.5 > foot) {
           out.signs.push({ p: comb(w.O, w.a, d.uc, UP, sy, w.n, 2.6), a: w.a, n: w.n });
+          castShade(plain, w, d.uc, sy, 17, 8.5, 3.7, 0.4);
         }
       }
       // a fire-alarm call point beside the doors that lead out
@@ -712,6 +929,7 @@ export function buildRoom(room, opts) {
           const p = comb(w.O, w.a, u, UP, 138, w.n, 2.2);
           obox(g, p, w.a, UP, w.n, 4.5, 4.5, 2.2);
           plain.push({ mat: "red", geo: g });
+          castShade(plain, w, u, 138, 4.5, 4.5, 4.4, 0.5);
           // its break-glass window: a white square in the red frame
           const win = new Geo();
           obox(win, comb(p, w.n, 2.25, UP, 0.3), w.a, UP, w.n, 2.9, 2.9, 0.15);
@@ -749,26 +967,28 @@ export function buildRoom(room, opts) {
     const ids = [[0, 0], [cw, 0], [cw, ch], [0, ch]].map(([uu, vv]) =>
       g.v(comb(O, a, uu, UP, vv), n, [uu / cw, vv / ch], [uu, vv]));
     g.quad(ids[0], ids[1], ids[2], ids[3]);
-    const rails = [
-      // frame rails as world boxes (min, max), for the canvas's own shadows
-      railBox(C, a, n, -cw / 2 - FRAME_W, ch / 2, cw / 2 + FRAME_W, ch / 2 + FRAME_W, 7),
-      railBox(C, a, n, -cw / 2 - FRAME_W, -ch / 2 - FRAME_W, cw / 2 + FRAME_W, -ch / 2, 7),
-      railBox(C, a, n, -cw / 2 - FRAME_W, -ch / 2, -cw / 2, ch / 2, 7),
-      railBox(C, a, n, cw / 2, -ch / 2, cw / 2 + FRAME_W, ch / 2, 7),
+    // the frame's rails round it: what they shade of it, lamp by lamp, is
+    // set by the lip they show it, and they dim its edges a little
+    const rails = (off, h, rho) => [
+      { u0: -FRAME_W, u1: cw + FRAME_W, v0: ch + off, v1: ch + FRAME_W, h, rho },
+      { u0: -FRAME_W, u1: cw + FRAME_W, v0: -FRAME_W, v1: -off, h, rho },
+      { u0: -FRAME_W, u1: -off, v0: -FRAME_W, v1: ch + FRAME_W, h, rho },
+      { u0: cw + off, u1: cw + FRAME_W, v0: -FRAME_W, v1: ch + FRAME_W, h, rho },
     ];
     const cs = surface(Object.assign({ mat: "canvas", U: cw, V: ch, t: Math.max(2, Math.min(5, Math.max(cw, ch) / 40)),
-      geo: g, kind: "canvas", art: art, rho: [0.22, 0.2, 0.17], patch: false, occ: rails },
+      geo: g, kind: "canvas", art: art, rho: [0.22, 0.2, 0.17], patch: false, boxes: rails(1, 2), near: rails(0.4, 3, 0.25) },
       planeFns(O, a, UP, n)));
     S.push(cs);
     // the frame, and the little baked plane that lights it
     const fr2 = buildFrame(C, a, n, cw, ch, art.frame || 0);
     S.push(fr2.surf);
-    out.arts.push({ art, canvas: cs, frame: fr2.geo, frameLight: fr2.surf });
+    out.arts.push({ art, canvas: cs, frame: fr2.geo, frameLight: fr2.surf, facets: fr2.facets, wall: wallSurf[w.id] });
+    if (art.label) castShade(plain, w, (art.lx - w.O[0]) * a[0] + (art.lz - w.O[2]) * a[2], art.ly, 11, 7, 0.9, 0.42);
     // the whole framed piece shadows the wall behind it
-    wallSurf[w.id].occ.push(railBox(C, a, n, -cw / 2 - FRAME_W, -ch / 2 - FRAME_W,
-      cw / 2 + FRAME_W, ch / 2 + FRAME_W, 6.8));
-    wallSurf[w.id].hung = wallSurf[w.id].hung || [];
-    wallSurf[w.id].hung.push([u - cw / 2 - FRAME_W, u + cw / 2 + FRAME_W, cy - ch / 2 - FRAME_W, cy + ch / 2 + FRAME_W]);
+    const box = { u0: u - cw / 2 - FRAME_W, u1: u + cw / 2 + FRAME_W, v0: cy - ch / 2 - FRAME_W, v1: cy + ch / 2 + FRAME_W, h: 6.2, rho: 0.12 };
+    wallSurf[w.id].boxes.push(box);
+    wallSurf[w.id].near.push(box);
+    wallSurf[w.id].hung.push([box.u0, box.u1, box.v0, box.v1]);
     // its spotlight: hung from the vault (or a flat ceiling's track) about
     // 30° off the vertical from the picture, the museum rule of thumb
     let dT = 120, hS = 0;
@@ -783,14 +1003,14 @@ export function buildRoom(room, opts) {
     const dir = norm(sub(target, yoke));
     const lens = add(yoke, mul(dir, 9));
     const dist = Math.hypot(...sub(target, lens));
-    const outer = Math.max(0.2, Math.min(0.6, Math.atan((Math.max(cw, ch) / 2 + 30) / dist)));
+    const wide = 0.45 * Math.max(0.2, Math.min(0.69, (Math.max(cw, ch) / 2 + 30) / dist));   // its beam's spread, as a tangent
     const cosInc = Math.max(0.2, -dot(dir, n));
     // A big canvas outgrows a spot's pool, which only catches its top: from
     // about two metres it gets a flood instead, an even light over the whole
     // picture that fades out softly well past the frame. In between, a blend.
     const t = Math.max(0, Math.min(1, (Math.max(cw, ch) - 110) / 90));
     const s = t * t * (3 - 2 * t);
-    if (s < 1) out.lights.push({ type: "spot", p: lens, d: dir, cosOut: Math.cos(outer), cosIn: Math.cos(outer * 0.3),
+    if (s < 1) out.lights.push({ type: "spot", p: lens, d: dir, fall: 1 / (2 * wide * wide),
                                  I: mul(WARM, (1 - s) * E_ART * dist * dist / cosInc) });
     if (s > 0) {
       const hw = cw / 2 + FRAME_W, hh = ch / 2 + FRAME_W, hm = Math.min(hw, hh);
@@ -804,19 +1024,18 @@ export function buildRoom(room, opts) {
   });
   Object.values(tracks).forEach((tr) => buildTrack(tr, c, plain));
 
-  /* ---- the ceiling's wash: a hidden cove of light round the room ----
-     An upward-facing strip along each wall, just under the springing line
-     (or, under a flat ceiling, a little lower and further out), lights the
-     vault in one smooth gradient. bake.js balances it against the room's
-     other light. */
-  const flat = c.type === "skylight";
+  /* ---- the cove ----
+     A strip of light on the cornice's ledge, leaning into the room: it lights
+     the vault in one smooth sweep that starts, as it should, at the ledge.
+     Under a barrel it runs along the two long sides only. bake.js balances it
+     against the room's other light. */
   Object.values(fr.walls).forEach((w) => {
-    const out0 = flat ? 70 : 45, wd = 14, y = flat ? c.Hs - 30 : c.Hs - 6;
-    const e = 25;
+    if (c.type === "barrel" && archesOn(w, c).length) return;
+    const e = 10, lean = 0.5, y = yC + 1.5;
+    const at = (u, k) => comb(w.O, w.a, u, UP, y - k * lean, w.n, 5 + k);
     out.emitters.push({
-      pts: [comb(w.O, w.a, e, UP, y, w.n, out0), comb(w.O, w.a, w.len - e, UP, y, w.n, out0),
-            comb(w.O, w.a, w.len - e, UP, y, w.n, out0 + wd), comb(w.O, w.a, e, UP, y, w.n, out0 + wd)],
-      n: UP, L: mul(WASH, 4),
+      pts: [at(e, -2.6), at(w.len - e, -2.6), at(w.len - e, 2.6), at(e, 2.6)],
+      n: norm(comb([0, 0, 0], UP, 1, w.n, lean)), L: mul(WASH, 11), lip: { O: w.O, n: w.n, y: yC },
     });
   });
 
@@ -840,20 +1059,107 @@ export function buildRoom(room, opts) {
                       I: mul(WARM, Math.PI * 0.6 * y * y) });
   });
 
-  return { room, fr, c, S, derived, plain, out, wallSurf };
+  return { room, fr, c, S, plain, out, wallSurf };
 }
 
-function railBox(C, a, n, u0, v0, u1, v1, depth) {
-  const p0 = comb(C, a, u0, UP, v0), p1 = comb(C, a, u1, UP, v1, n, depth);
-  return { min: [Math.min(p0[0], p1[0]), Math.min(p0[1], p1[1]), Math.min(p0[2], p1[2])],
-           max: [Math.max(p0[0], p1[0]), Math.max(p0[1], p1[1]), Math.max(p0[2], p1[2])] };
+/* A shut door: a tall pair of oak leaves standing back in the opening, framed
+   up as a joiner makes them — stiles and rails, and in every frame a raised
+   panel behind a bold moulding that stands proud of both. */
+const LEAF_BACK = 18.5;                     // from the wall's face to the leaves'
+const LEAF_TONE = [0.50, 0.42, 0.36];       // the same oak, stained dark
+const STILE = 13;
+const PANEL = profile([
+  [[0, 0], [0, 0.8]],
+  ovolo(0, 0.8, 1.2, 1.7, 4),
+  join(ovolo(2.6, 0.2, 1.2, 1.7, 4).reverse(), cavetto(4.1, -1.3, 2.6, 0.2, 4).reverse()),
+  [[4.1, -1.3], [4.1, -1.7]],
+  [[4.1, -1.7], [6.1, -1.7]],
+  [[6.1, -1.7], [6.1, -1.3]],
+  [[6.1, -1.3], [11.6, -0.4]],
+  [[11.6, -0.4], [11.6, 0]],
+], 1.4);
+const PANEL_IN = 11.6;
+// the bead down the meeting edge, covering the gap between the leaves
+const ASTRAGAL = profile([Array.from({ length: 9 }, (_, k) => {
+  const t = Math.PI * (1 - k / 8);
+  return [1.3 * Math.cos(t), 0.15 + 1.1 * Math.sin(t)];
+})], 1);
+function buildLeaves(w, d, S, plain) {
+  const l = d.uc - d.ow / 2, wide = d.ow / 2 - 0.6, y0 = 0.7, tall = d.oh - 1.0, f = tall / 320;
+  const face = comb(w.O, w.n, -LEAF_BACK, [0, 0, 0], 0);           // the plane of the leaves' faces
+  const special = { reveal: "leaf", w, d, T: REVEAL / 2 + 2, door: d, open: false };
+  const r = rand(seedOf(comb(w.O, w.a, d.uc, UP, 1)));
+  const rho = OAK_RGB.map((v, c) => v * LEAF_TONE[c] + 0.03);
+  const tone = () => { const t = 0.93 + 0.14 * r(); return LEAF_TONE.map((v) => v * t); };
+  // a board's own stave of the texture, stretched to the board's width
+  const board = (across) => {
+    const x = Math.floor(r() * STAVES) / STAVES, y = r(), k = (OAK_TILE[0] / STAVES - 0.5) / across;
+    return (c, s) => [x + (0.25 + c * k) / OAK_TILE[0], y + s / OAK_TILE[1]];
+  };
+  // rails' feet and heads, from the bottom of the leaf up
+  const rails = [[0, 24], [94, 110], [233, 246], [307, 320]].map((q) => q.map((v) => v * f));
+  [l + 0.3, d.uc + 0.3].forEach((u0) => {
+    const O = comb(face, w.a, u0, UP, y0), g = new Geo();
+    g.tinted = true;
+    const plank = (a0, a1, b0, b1, upright) => {
+      const at = board(upright ? a1 - a0 : b1 - b0), t = tone();
+      const q = [[a0, b0], [a1, b0], [a1, b1], [a0, b1]].map(([a, b]) =>
+        g.v(comb(O, w.a, a, UP, b), w.n, upright ? at(a - a0, b) : at(b - b0, a), [a, b], t));
+      g.quad(q[0], q[1], q[2], q[3]);
+    };
+    plank(0, STILE, 0, tall, true);
+    plank(wide - STILE, wide, 0, tall, true);
+    rails.forEach(([b0, b1]) => plank(STILE, wide - STILE, b0, b1, false));
+    S.push(surface(Object.assign({ mat: "oak", U: wide, V: tall, tu: 4, tv: 6, geo: g, kind: "leaf", patch: false, rho, special },
+      planeFns(O, w.a, UP, w.n))));
+    rails.slice(1).forEach(([top], k) => {
+      const b0 = rails[k][1], W = wide - 2 * STILE, H = top - b0, c = comb(O, w.a, STILE, UP, b0);
+      // round the panel: foot, head and the two sides, mitred
+      [[c, w.a, UP, W], [comb(c, UP, H, [0, 0, 0], 0), w.a, DOWN, W],
+       [c, UP, w.a, H], [comb(c, w.a, W, [0, 0, 0], 0), UP, mul(w.a, -1), H]].forEach(([o, R, C, len]) => {
+        const at = board(PANEL.girth + 0.5), t = tone();
+        runMoulding(S, { mat: "oak", prof: PANEL, O: o, R, C, N: w.n, s0: (x) => x, s1: (x) => len - x,
+          uv: (s, v) => at(v, s), tint: () => t, probe: [5, 2.5], rho, bounce: 0.15, recess: { w, d } });
+      });
+      // and its raised field, of boards glued up side by side
+      const pg = new Geo(), P = comb(c, w.a, PANEL_IN, UP, PANEL_IN), pw = W - 2 * PANEL_IN, ph = H - 2 * PANEL_IN;
+      const x = r(), y = r(), t = tone();
+      pg.tinted = true;
+      const q = [[0, 0], [pw, 0], [pw, ph], [0, ph]].map(([a, b]) =>
+        pg.v(comb(P, w.a, a, UP, b), w.n, [x + a / OAK_TILE[0], y + b / OAK_TILE[1]], [a, b], t));
+      pg.quad(q[0], q[1], q[2], q[3]);
+      S.push(surface(Object.assign({ mat: "oak", U: pw, V: ph, tu: 6, tv: 6, geo: pg, kind: "leaf", patch: false, rho, special },
+        planeFns(P, w.a, UP, w.n))));
+    });
+  });
+  const bead = board(ASTRAGAL.girth + 0.5), bt = tone();
+  runMoulding(S, { mat: "oak", prof: ASTRAGAL, O: comb(face, w.a, d.uc, UP, y0), R: UP, C: w.a, N: w.n, s0: () => 0, s1: () => tall,
+    uv: (s, v) => bead(v, s), tint: () => bt, probe: [0, 3], rho, bounce: 0.15, recess: { w, d } });
+  // the dark behind the gaps round them
+  const dark = new Geo();
+  const dq = [[0, 0], [d.ow, 0], [d.ow, d.oh], [0, d.oh]].map(([a, b]) => dark.v(comb(face, w.a, l + a, UP, b, w.n, -3), w.n, [0, 0]));
+  dark.quad(dq[0], dq[1], dq[2], dq[3]);
+  plain.push({ mat: "shadowVoid", geo: dark });
+  // a lever on each, on its round rose, and the lock's escutcheon below
+  const steel = new Geo(), lock = (rails[1][0] + rails[1][1]) / 2 + y0;
+  [-1, 1].forEach((sd) => {
+    const u = d.uc + sd * (0.3 + STILE * 0.62), p = comb(face, w.a, u, UP, lock);
+    cylinder(steel, p, w.n, 0.8, 2.6, 24);
+    cylinder(steel, p, w.n, 5.2, 1.0, 12);
+    cylinder(steel, comb(p, w.n, 5.2, w.a, -sd * 1.0), mul(w.a, sd), 13, 0.95, 12);
+    cylinder(steel, comb(p, UP, -8.5, [0, 0, 0], 0), w.n, 0.6, 2.2, 20);
+    castShade(plain, w, u, lock, 2.6, 2.6, 1.6, 0.4, 0.1 - LEAF_BACK);
+    castShade(plain, w, u + sd * 5.5, lock, 7, 0.95, 5, 0.35, 0.1 - LEAF_BACK);
+    castShade(plain, w, u, lock - 8.5, 2.2, 2.2, 1.2, 0.35, 0.1 - LEAF_BACK);
+  });
+  plain.push({ mat: "steel", geo: steel });
 }
 
-/* What fills an opening that isn't a passage: the front door's photographed
-   leaves, a closed door's panelled leaf, the dark beyond a stair or corridor
-   (a stairway's real flight comes from stairs.js). A clickable plane rides
-   in the opening of every portal. */
-function buildDoorFill(w, d, room, plain, out) {
+/* What fills an opening that leads to no next room: the front door's
+   photographed leaves, a shut door's panelled ones, or the start of a
+   stairway or a passage, built apart. A clickable plane rides in the opening
+   of every portal. */
+function buildDoorFill(w, d, room, S, plain, out) {
   if (d.kind === "entry" || d.kind === "exit") return;
   const T = REVEAL / 2 + 2;
   const back = mul(w.n, -1);
@@ -866,105 +1172,12 @@ function buildDoorFill(w, d, room, plain, out) {
     plain.push({ mat: "frontDoor", geo: g });
     return;
   }
-  if (d.closed || d.kind === "pass") {
-    if (d.closed) {
-      // a tall pair of panelled oak leaves, meeting in the middle
-      const lg = new Geo();
-      const half = d.ow / 2;
-      [-1, 1].forEach((sd) => {
-        const lc = comb(C, w.a, sd * half / 2, UP, 0);
-        obox(lg, lc, w.a, UP, w.n, half / 2 - 0.4, d.oh / 2, 2.5);
-        // two raised fields per leaf, bevelled all round: the bevels face
-        // up, down and aside, so the room's light shades each differently
-        // and the fields read even seen square-on
-        [[0.27, 0.36], [0.73, 0.4]].forEach(([fy, fh]) => {
-          const pc = comb(lc, UP, (fy - 0.5) * d.oh, w.n, 2.5);
-          const fw = half / 2 - 13, fv = fh * d.oh / 2, bev = 4.5, rise = 2;
-          const top = (s, t) => comb(pc, w.a, s * (fw - bev), UP, t * (fv - bev), w.n, rise);
-          const base = (s, t) => comb(pc, w.a, s * fw, UP, t * fv);
-          const face = (pts, n) => {
-            const ids = pts.map((pt) => lg.v(pt, n, [0, 0]));
-            lg.quad(ids[0], ids[1], ids[2], ids[3]);
-          };
-          const tilt = (dir) => norm(add(mul(w.n, bev), mul(dir, rise)));
-          face([top(-1, -1), top(1, -1), top(1, 1), top(-1, 1)], w.n);
-          face([base(-1, 1), base(1, 1), top(1, 1), top(-1, 1)], tilt(UP));
-          face([base(-1, -1), base(1, -1), top(1, -1), top(-1, -1)], tilt(DOWN));
-          face([base(1, -1), base(1, 1), top(1, 1), top(1, -1)], tilt(w.a));
-          face([base(-1, -1), base(-1, 1), top(-1, 1), top(-1, -1)], tilt(mul(w.a, -1)));
-        });
-      });
-      // the grain at the oak's own scale (60 cm across, 240 along), straight
-      // up each leaf
-      for (let k = 0; k < lg.count; k++) {
-        lg.uv[2 * k] = (lg.p[3 * k] * w.a[0] + lg.p[3 * k + 2] * w.a[2]) / 60;
-        lg.uv[2 * k + 1] = lg.p[3 * k + 1] / 240;
-      }
-      plain.push({ mat: "leafOak", geo: lg });
-      const h = new Geo();
-      [-1, 1].forEach((sd) => {
-        const hp = comb(C, w.a, sd * 7, UP, -14, w.n, 2.5);
-        cylinder(h, hp, w.n, 5, 1.1, 10);
-        cylinder(h, add(hp, mul(w.n, 5)), mul(w.a, sd), 12, 0.9, 10);
-      });
-      plain.push({ mat: "steel", geo: h });
-      return;
-    }
-    // an open passage: the arch runs on as a short corridor and the light
-    // dies away down it — where it goes, you find out by walking in
-    const g = new Geo();
-    g.tinted = true;
-    const gf = new Geo();
-    gf.tinted = true;
-    const D2 = 300, rr = d.ow / 2, hj = d.arch ? d.oh - rr : d.oh;
-    const fade = (dd) => { const k = 0.78 * Math.pow(Math.max(0, 1 - dd / D2), 1.7); return [k, k, k * 0.97]; };
-    const at = (u, v, dd) => comb(w.O, w.a, d.uc + u, UP, v, back, T + dd);
-    const steps = 10;
-    for (let k = 0; k < steps; k++) {
-      const d0 = (k / steps) * D2, d1 = ((k + 1) / steps) * D2;
-      // floor
-      const fq = [[-rr, d0], [rr, d0], [rr, d1], [-rr, d1]].map(([u, dd]) => {
-        const p = at(u, 0.05, dd);
-        return gf.v(p, UP, [p[0] / FLOOR_TILE_REF.v, p[2] / FLOOR_TILE_REF.v], null, fade(dd));
-      });
-      gf.quad(fq[0], fq[1], fq[2], fq[3]);
-      // jambs
-      [[-rr, w.a], [rr, mul(w.a, -1)]].forEach(([u, nrm]) => {
-        const q = [[0, d0], [hj, d0], [hj, d1], [0, d1]].map(([v, dd]) => g.v(at(u, v, dd), nrm, [0, 0], null, fade(dd)));
-        g.quad(q[0], q[1], q[2], q[3]);
-      });
-      if (!d.arch) {
-        // a squared corridor: a flat ceiling at the lintel
-        const q = [[-rr, d0], [rr, d0], [rr, d1], [-rr, d1]].map(([u, dd]) =>
-          g.v(at(u, hj, dd), DOWN, [0, 0], null, fade(dd)));
-        g.quad(q[0], q[1], q[2], q[3]);
-        continue;
-      }
-      // the arch's vault
-      const n = 16;
-      for (let j = 0; j < n; j++) {
-        const t0 = (j / n) * Math.PI, t1 = ((j + 1) / n) * Math.PI;
-        const pt = (th, dd) => at(rr * Math.cos(th), hj + rr * Math.sin(th), dd);
-        const nr = (th) => norm(add(mul(w.a, -Math.cos(th)), mul(UP, -Math.sin(th))));
-        const q = [g.v(pt(t0, d0), nr(t0), [0, 0], null, fade(d0)), g.v(pt(t1, d0), nr(t1), [0, 0], null, fade(d0)),
-                   g.v(pt(t1, d1), nr(t1), [0, 0], null, fade(d1)), g.v(pt(t0, d1), nr(t0), [0, 0], null, fade(d1))];
-        g.quad(q[0], q[1], q[2], q[3]);
-      }
-    }
-    plain.push({ mat: "passWall", geo: g });
-    plain.push({ mat: "passFloor", geo: gf });
-    const end = new Geo();
-    obox(end, at(0, d.oh / 2, D2), w.a, UP, w.n, rr + 2, d.oh / 2 + 2, 1);
-    plain.push({ mat: "shadowVoid", geo: end });
-    // the ground the corridor takes up beyond the wall, for walk.js
-    const cs = [at(-rr, 0, 0), at(rr, 0, 0), at(-rr, 0, D2), at(rr, 0, D2)];
-    out.extents.push({ x0: Math.min(...cs.map((p) => p[0])), x1: Math.max(...cs.map((p) => p[0])),
-                       z0: Math.min(...cs.map((p) => p[2])), z1: Math.max(...cs.map((p) => p[2])) });
-  } else {
-    // a stairway: stairs.js builds the hall behind
-    out.stairs = out.stairs || [];
-    out.stairs.push({ w, d, room });
+  if (d.closed) {
+    buildLeaves(w, d, S, plain);
+    return;
   }
+  // behind an open one, a stairway (stairs.js) or a passage (passage.js)
+  out.halls.push({ w, d, room });
   if (d.pi != null) {
     const g = new Geo();
     const q = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([s, t]) =>

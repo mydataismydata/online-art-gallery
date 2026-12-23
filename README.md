@@ -71,11 +71,12 @@ Every collection is **visible to everyone** who can sign in; only its creating C
 ## The Museum — a walkable 3-D gallery
 
 **Walk the Museum** in the top bar opens a first-person walk through rooms of your art,
-built like the galleries of an old palace: thick walls of white plaster under
-groin vaults, barrel vaults with frosted half-round windows, or — for the
-largest rooms — a tall skylit hall; every doorway cut deep through the wall
-and framed in limestone; strip-oak floors with a slim oak skirting; green exit
-signs over the ways back out. Each painting hangs to scale in a gilt frame, lit by its own
+built like the galleries of an old palace: thick walls of white plaster and a
+moulded cornice under groin vaults, barrel vaults with frosted half-round
+windows, or — for the largest rooms — a tall skylit hall; every doorway cut
+deep through the wall and framed in a stepped limestone architrave on a low
+stone base; oak-board floors with a slim oak skirting; green exit signs over
+the ways back out. Each painting hangs to scale in a gilt frame, lit by its own
 spotlight, with a small placard beside it, and between storeys a real oak
 staircase climbs a two-storey stair hall.
 
@@ -85,6 +86,9 @@ light is baked on the visitor's own machine when the walk opens — a small
 radiosity solve per room, in a Web Worker — so the corners, the vaults and
 the pools under the spotlights are lit the way real light lights them, and
 the floor, the gilding and the varnish reflect the room around them. The
+mouldings are real relief, not pictures of it, and the floorboards are laid
+from photographed oak (`static/img/oak.webp`), each its own length, shade and
+stretch of grain. Only the rooms in sight through the doorways are drawn. The
 renderer lives in `static/museum3d/`; app.js plans the rooms and owns the
 walking.
 
