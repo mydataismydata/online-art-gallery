@@ -5,7 +5,8 @@
    What reaches a point on a wall, the floor, the vault or a canvas:
 
    - DIRECT light, exactly: every spotlight (inverse square, its cone's soft
-     edge, the angle it strikes at), every downlight, and every area of light
+     edge, the angle it strikes at), every big canvas's flood, every
+     downlight, and every area of light
      — a frosted lunette, a skylight's opening, the bright doorway into the
      next room — through the analytic irradiance of a glowing polygon,
      clipped to the point's horizon. A framed painting stands in the way of
@@ -105,6 +106,19 @@ function makeDirect(out, which, parts) {
       if (L.type === "spot") {
         f = smoothstep(L.cosOut, L.cosIn, cosA);
         if (f <= 0) continue;
+      } else if (L.type === "flood") {
+        // A flood lays L.I on its picture's wall wherever its soft-edged
+        // plateau reaches, however slanting the light: its strength along
+        // this ray is read where the ray meets that wall, and carries on
+        // to whatever the ray lights first (the frame, the floor).
+        const den = (L.wn[0] * lx + L.wn[1] * ly + L.wn[2] * lz) / d;
+        if (den <= 0.02) continue;
+        const tw = L.h / den;
+        const qx = L.p[0] - lx / d * tw - L.c[0], qy = L.p[1] - ly / d * tw - L.c[1], qz = L.p[2] - lz / d * tw - L.c[2];
+        const u = Math.abs(qx * L.wa[0] + qz * L.wa[2]), v = Math.abs(qy);
+        f = (1 - smoothstep(L.hw - L.fi, L.hw + L.fo, u)) * (1 - smoothstep(L.hh - L.fi, L.hh + L.fo, v));
+        if (f <= 0) continue;
+        f *= tw * tw / den;
       } else {
         if (cosA <= 0) continue;
         f = Math.pow(cosA, L.m);

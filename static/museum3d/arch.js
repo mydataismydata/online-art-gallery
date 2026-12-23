@@ -14,7 +14,8 @@
      edged in LED;
    - strip-oak floors and a slim oak skirting;
    - a white track hung on rods along each hung wall, one spotlight per
-     painting aimed at it, small recessed downlights in the vault, and a
+     painting aimed at it (for a big canvas, an even flood over the whole
+     picture), small recessed downlights in the vault, and a
      green exit sign over the doors that lead back toward the entrance.
 
    Its output is what the light baker and the renderer need: SURFACES (the
@@ -784,8 +785,18 @@ export function buildRoom(room, opts) {
     const dist = Math.hypot(...sub(target, lens));
     const outer = Math.max(0.2, Math.min(0.6, Math.atan((Math.max(cw, ch) / 2 + 30) / dist)));
     const cosInc = Math.max(0.2, -dot(dir, n));
-    out.lights.push({ type: "spot", p: lens, d: dir, cosOut: Math.cos(outer), cosIn: Math.cos(outer * 0.3),
-                      I: mul(WARM, E_ART * dist * dist / cosInc) });
+    // A big canvas outgrows a spot's pool, which only catches its top: from
+    // about two metres it gets a flood instead, an even light over the whole
+    // picture that fades out softly well past the frame. In between, a blend.
+    const t = Math.max(0, Math.min(1, (Math.max(cw, ch) - 110) / 90));
+    const s = t * t * (3 - 2 * t);
+    if (s < 1) out.lights.push({ type: "spot", p: lens, d: dir, cosOut: Math.cos(outer), cosIn: Math.cos(outer * 0.3),
+                                 I: mul(WARM, (1 - s) * E_ART * dist * dist / cosInc) });
+    if (s > 0) {
+      const hw = cw / 2 + FRAME_W, hh = ch / 2 + FRAME_W, hm = Math.min(hw, hh);
+      out.lights.push({ type: "flood", p: lens, d: dir, c: C, wa: a, wn: n, h: dot(sub(lens, C), n),
+                        hw, hh, fi: 0.35 * hm, fo: 40 + 0.6 * hm, I: mul(WARM, s * E_ART) });
+    }
     const tr = tracks[w.id] = tracks[w.id] || { w, dT, hS, u0: Infinity, u1: -Infinity, spots: [] };
     tr.u0 = Math.min(tr.u0, u - cw / 2 - 40);
     tr.u1 = Math.max(tr.u1, u + cw / 2 + 40);
