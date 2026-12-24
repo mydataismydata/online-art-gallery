@@ -252,7 +252,7 @@ function plant(surfs, q) {
   });
   const T = {
     n: 0, top: level(cap), mid: level(cap * 4), leaf: level(cap * 16),
-    poly: new Float64Array(cap * 16 * 15), np: new Uint8Array(cap * 16),
+    poly: new Float64Array(cap * 16 * 15), np: new Uint8Array(cap * 16), front: new Float32Array(cap * 16),
     rho: new Float64Array(cap * 16 * 3), wall: new Uint8Array(cap), of: [], grids: [],
   };
   const cu = new Float64Array(25), cv = new Float64Array(25), cs = new Float64Array(25), cp = [];
@@ -278,7 +278,7 @@ function plant(surfs, q) {
         const ring = [a * 5 + b, a * 5 + 5 + b, a * 5 + 6 + b, a * 5 + 1 + b];
         // the leaf's corners, cut along the surface's own edge where that
         // edge runs through it
-        let m = 0;
+        let m = 0, cut = false;
         const at = lf * 15;
         if (s.side) {
           for (let k = 0; k < 4; k++) {
@@ -288,7 +288,7 @@ function plant(surfs, q) {
             if (inP !== inQ) {
               const t = cs[p] / (cs[p] - cs[q2]);
               T.poly.set(s.P(cu[p] + (cu[q2] - cu[p]) * t, cv[p] + (cv[q2] - cv[p]) * t), at + 3 * m);
-              m++;
+              m++; cut = true;
             }
           }
         } else if (!s.inside || s.inside(uc, vc)) {
@@ -298,17 +298,36 @@ function plant(surfs, q) {
         if (m < 3) continue;
         // its area and middle, as a fan of triangles
         const V = T.poly;
+        let fx = 0, fy = 0, fz = 0;
         fan[0] = fan[1] = fan[2] = fan[3] = 0;
         for (let k = 1; k < m - 1; k++) {
           const p = at + 3 * k, r = p + 3;
           const ax = V[p] - V[at], ay = V[p + 1] - V[at + 1], az = V[p + 2] - V[at + 2];
           const bx = V[r] - V[at], by = V[r + 1] - V[at + 1], bz = V[r + 2] - V[at + 2];
-          const t = 0.5 * Math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx);
-          fan[0] += t;
+          const cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+          const t = 0.5 * Math.hypot(cx, cy, cz);
+          fan[0] += t; fx += cx; fy += cy; fz += cz;
           for (let c = 0; c < 3; c++) fan[1 + c] += t * (V[at + c] + V[p + c] + V[r + c]) / 3;
         }
         if (fan[0] < 0.5) continue;
-        const n = s.N(uc, Math.min(vc, s.V));
+        let n = s.N(uc, Math.min(vc, s.V));
+        // How far off a leaf's plane counts as in front of it. A leaf that was
+        // cut faces the way its own polygon does, and on a vault that polygon
+        // isn't quite flat: go by the middle of the whole one, or by the plane
+        // alone, and the plaster beside a groin finds itself in front of its
+        // own leaf, and glows.
+        let front = 0.02;
+        if (cut) {
+          const l = (fx * n[0] + fy * n[1] + fz * n[2] < 0 ? -1 : 1) / (Math.hypot(fx, fy, fz) || 1);
+          n = [fx * l, fy * l, fz * l];
+          let off = 0;
+          for (let k = 0; k < m; k++) {
+            const p = at + 3 * k;
+            off = Math.max(off, (V[p] - fan[1] / fan[0]) * n[0] + (V[p + 1] - fan[2] / fan[0]) * n[1] + (V[p + 2] - fan[3] / fan[0]) * n[2]);
+          }
+          front += 1.2 * off;
+        }
+        T.front[lf] = front;
         const F = T.leaf;
         F.A[lf] = fan[0]; F.x[lf] = fan[1] / fan[0]; F.y[lf] = fan[2] / fan[0]; F.z[lf] = fan[3] / fan[0];
         F.nx[lf] = n[0]; F.ny[lf] = n[1]; F.nz[lf] = n[2];
@@ -369,7 +388,7 @@ function couplings(T) {
           const m = T.np[k];
           if (!m) continue;
           const F = T.leaf;
-          if ((px - F.x[k]) * F.nx[k] + (py - F.y[k]) * F.ny[k] + (pz - F.z[k]) * F.nz[k] <= 0.05) continue;
+          if ((px - F.x[k]) * F.nx[k] + (py - F.y[k]) * F.ny[k] + (pz - F.z[k]) * F.nz[k] <= Math.max(0.05, T.front[k])) continue;
           e += polyFlux(T.poly, k * 15, m, px, py, pz, ax, ay, az);
         }
         K[i * n + j] = e;
@@ -448,7 +467,7 @@ function gather(T, px, py, pz, nx, ny, nz, o) {
         const np = T.np[k];
         if (!np) continue;
         const cj = (px - f.x[k]) * f.nx[k] + (py - f.y[k]) * f.ny[k] + (pz - f.z[k]) * f.nz[k];
-        if (cj <= 0.02) continue;
+        if (cj <= T.front[k]) continue;
         const e = polyFlux(T.poly, k * 15, np, px, py, pz, nx, ny, nz);
         if (e <= 0) continue;
         const y = f.Y[k];

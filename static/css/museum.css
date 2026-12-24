@@ -87,8 +87,15 @@ body.mu-open { overflow: hidden; }
 }
 .mu-map .mm-room.on { fill: rgba(194, 160, 97, .28); stroke: var(--gold); }
 .mu-map .mm-room:hover { fill: #4c443a; }
+/* a real building's plan: its outside walls, the great hall's open space seen
+   from above, and the flights of the stairs */
+.mu-map .mm-shell { fill: #1a1612; stroke: rgba(236, 228, 212, .55); stroke-width: var(--mm-sw, 2px); }
+.mu-map .mm-void { fill: #201b16; }
+.mu-map .mm-steps { fill: #2a251f; }
+.mu-map .mm-cross { fill: none; stroke: rgba(236, 228, 212, .22); stroke-width: calc(var(--mm-sw, 2px) * .6); pointer-events: none; }
 /* Room-coloured, drawn over the shared wall: the opening. */
 .mu-map .mm-door { fill: #332d26; pointer-events: none; }
+.mu-map .mm-front { fill: var(--gold); opacity: .75; }
 .mu-map .mm-num {
   fill: rgba(236, 227, 210, .55); font-family: var(--sans);
   text-anchor: middle; dominant-baseline: central;
@@ -151,6 +158,8 @@ body.mu-open { overflow: hidden; }
 .seg-btn:last-child { border-radius: 0 20px 20px 0; }
 .seg-btn.on { background: var(--gold-tint2); color: var(--gold-hi); border-color: var(--gold-line); }
 .seg-btn.on + .seg-btn { border-left-color: var(--gold-line); }
+.seg-btn:disabled { cursor: default; }
+.seg-btn:disabled:not(.on) { color: var(--off2); }
 
 .mroom-merge { font-size: 12px; }
 .mroom-via-l { margin-left: 10px; white-space: nowrap; }
@@ -159,6 +168,8 @@ body.mu-open { overflow: hidden; }
 .mfloors { display: flex; align-items: center; gap: 16px; margin: 20px 0 4px; }
 .mfloors .seg { margin-left: 0; }
 .mfloors-n { white-space: nowrap; }
+.mfloor-loop { margin: 10px 0 0; }
+.mfloor-loop .linkbtn { font-size: inherit; }
 
 /* The folded-away help: a small "i" in the byline, the old hint below. */
 .info-i {

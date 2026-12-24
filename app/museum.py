@@ -3,10 +3,13 @@
 One hang per box, stored in data/museum.json: an ordered list of rooms, each an
 ordered list of work ids plus a layout — "normal" (small padding, small pieces
 may pair up two high), "stacked" (the salon wall: piles climb to three high
-and taller pieces join them) or "breezeway" (a passthrough hall: doors fixed
-on opposite walls, works on the two sides only). The rooms are the walk:
-room 1's door is the entrance, each further room opens off the last. A room
-may carry a name — its signage in the walk; unnamed rooms go by their number.
+and taller pieces join them), "breezeway" (a passthrough hall: doors fixed
+on opposite walls, works on the two sides only) or "hall" (the great hall, two
+storeys high in the middle of the building). The rooms are the walk:
+room 1's door is the entrance, each further room opens off the last, and the
+last may open back onto the first: a floor whose rooms come round like that is
+a loop to walk, and such floors stand one on another as a real building's do. A
+room may carry a name — its signage in the walk; unnamed rooms go by their number.
 
 Membership is by work id, like a collection, and with the same manners: a work
 whose file has gone simply drops off the wall (resolve skips it), and an artist
@@ -24,7 +27,7 @@ from . import config, library
 
 _lock = threading.RLock()
 
-LAYOUTS = ("normal", "stacked", "breezeway")
+LAYOUTS = ("normal", "stacked", "breezeway", "hall")
 DEFAULT_LAYOUT = "normal"
 
 # Earlier museums spoke differently: "tight" is today's normal, and "spacious"
@@ -36,22 +39,26 @@ LEGACY_LAYOUTS = {"tight": "normal", "spacious": "normal"}
 # far wall, "s" the wall at your back, "w" left and "e" right. A work absent
 # from a room's walls map hangs wherever the layout finds space. A doorway
 # cuts its wall into two shoulders, and a pin may name one: "s1" is the first
-# shoulder as the walk reads the wall, "s2" the far one; plain "s" leaves the
-# side to the room. On a wall with no doorway the suffix simply falls away.
+# shoulder as the walk reads the wall, "s2" the next, and "s3" the last where
+# the wall has two doorways; plain "s" leaves the side to the room. On a wall
+# with no doorway the suffix simply falls away.
 WALLS = ("n", "s", "e", "w")
-PINS = WALLS + tuple(w + i for w in WALLS for i in ("1", "2"))
+PINS = WALLS + tuple(w + i for w in WALLS for i in ("1", "2", "3"))
 
 # Which of a room's OWN walls holds the doorway to the next room. The compass
 # is absolute — every room's north faces the same way — and any wall may hold
 # the door except, from room two on, the wall the room was itself entered
-# through: that one already leads backward.
+# through: that one already leads backward. A room that doesn't say goes
+# straight on. A floor's last room has such a door only to close the loop.
 OPPOSITE = {"n": "s", "s": "n", "e": "w", "w": "e"}
 DEFAULT_EXIT = "n"
 
 # A room's optional second opening: another cardinal wall, or a stairway.
 # Two rooms on the same floor whose extra doors face any cardinal become a
 # connected pair (a passage between them); an "up" pairs with a "down" on the
-# floor above to make a staircase. An unpaired extra door stands closed.
+# floor above to make a staircase. An unpaired extra door stands closed. On a
+# floor that comes round in a loop, one on the wall toward the middle opens on
+# the great hall.
 DOOR2 = ("n", "s", "e", "w", "up", "down")
 
 # Floors stack from 0 (the front-door floor, shown as "Floor 1"). Rooms are
@@ -78,28 +85,39 @@ def clean_door2(s):
 def _norm_exits(rooms):
     """Chain-normalise in place, floor by floor: within a floor each room's
     exit must be a wall and not the room's own entry (the opposite of the
-    previous room's exit); the floor's last room has no onward door. Every
-    floor's first room is entered from the south — the front door on the
-    ground floor, the arriving stairway above. A breezeway passes straight
-    through. The extra door may not sit on the entry or exit wall; a
-    breezeway allows none at all."""
+    previous room's exit). The floor's last room has none, or one that leads
+    back to the first room; whether the rooms really come round to it is the
+    walk's to see (static/app.js, muRing). A floor's first room is entered by
+    that way back, if there is one. The ground floor's has the front door on
+    its south wall. A breezeway passes straight through. The great hall stands
+    in the middle, outside the chain. The extra door may not sit on the entry
+    or exit wall; a breezeway allows none at all."""
     floors = {}
     for r in rooms:
         floors.setdefault(r.get("floor", 0), []).append(r)
     for f, frooms in floors.items():
-        entry = "s"
-        for i, r in enumerate(frooms):
-            last = i == len(frooms) - 1
+        hall = next((r for r in frooms if r.get("layout") == "hall"), None)
+        if hall is not None and len(frooms) > 1:
+            hall["exit"], hall["door2"] = None, ""
+        else:
+            hall = None
+        chain = [r for r in frooms if r is not hall]
+        back = chain[-1].get("exit") if len(chain) > 1 else None
+        entry = OPPOSITE[back] if back in WALLS else None if f else "s"
+        for i, r in enumerate(chain):
+            last = i == len(chain) - 1
             x = r.get("exit")
+            front = i == 0 and f == 0
             if last:
-                x = None
+                x = x if len(chain) > 1 and x in WALLS and x != entry else None
             elif r.get("layout") == "breezeway":
-                x = OPPOSITE[entry]
-            elif x not in WALLS or x == entry:
-                x = next(w for w in ("n", "e", "s", "w") if w != entry)
+                x = OPPOSITE.get(entry, DEFAULT_EXIT)
+            elif x not in WALLS or x == entry or (front and x == "s"):
+                x = OPPOSITE.get(entry, DEFAULT_EXIT) if not (front and entry == "n") else "e"
             r["exit"] = x
             d2 = clean_door2(r.get("door2"))
-            if r.get("layout") == "breezeway" or d2 == entry or (x and d2 == x):
+            if (r.get("layout") == "breezeway" or d2 == entry or (x and d2 == x)
+                    or (front and d2 == "s")):
                 d2 = ""
             r["door2"] = d2
             entry = OPPOSITE[x] if x else "s"
@@ -200,7 +218,7 @@ def detail():
 def save(rooms_in):
     """Replace the whole hang:
     [{work_ids: [...], walls: {id: "n"|"s"|"e"|"w" or a shoulder like "s1"},
-      layout: "normal"|"stacked"|"breezeway", name: "...",
+      layout: "normal"|"stacked"|"breezeway"|"hall", name: "...",
       color: "#rrggbb" (the walls' paint; empty = the stock grey),
       floor: 0-based storey, door2: extra opening ("n".."w"|"up"|"down"|"")}].
 
@@ -270,8 +288,9 @@ def hang(ids, floor=None):
         if not rooms:
             rooms = [{"work_ids": [], "layout": DEFAULT_LAYOUT, "floor": 0}]
             f = 0
-        target = max(i for i, r in enumerate(rooms)
-                     if r.get("floor", 0) == f)
+        # the last room of the walk, that is, not the great hall in its middle
+        there = [i for i, r in enumerate(rooms) if r.get("floor", 0) == f]
+        target = ([i for i in there if rooms[i].get("layout") != "hall"] or there)[-1]
         rooms[target]["work_ids"].extend(added)
         rec["rooms"] = rooms
         _write(rec)

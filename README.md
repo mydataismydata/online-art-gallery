@@ -99,6 +99,13 @@ walking.
   placard of whatever you stop in front of appears at the foot of the screen.
   Walk up to a stair door and you climb (or descend) the staircase behind it,
   round the half landing, and out on the other storey. `Esc` leaves.
+- **The building:** a floor whose last room opens on its first is a loop: walk on
+  and you come back to where you began. Its rooms stand round the four sides of a
+  building, and every looped floor shares the same outside walls, storey squarely
+  over storey, whatever the rooms inside do. The stairs stand in the middle,
+  beside the great hall if there is one, two storeys high. A room has windows only
+  in its outside walls and a skylight only where nothing stands above it, and its
+  vault stays under the floor over it. A floor that isn't a loop is a line of rooms.
 - **On a phone** the museum opens full screen, landscape only (portrait politely
   asks for the turn), with a half-transparent 4-way pad to move and pinch to zoom.
 - **Hanging (owner):** press **H** on any painting in the fullscreen viewer to
@@ -112,8 +119,11 @@ walking.
   doorway to the next room (**N**, **S**, **E** or **W**, less the wall it was
   entered through — so the museum wanders the plan rather than running one
   straight line), and give every room its fit —
-  **Tight** hangs close together, pairs small pieces two high, and sizes the room
-  snug around the count; **Spacious** hangs everything in one generous line.
+  **Normal** hangs close together and pairs small pieces two high; **Stacked** is
+  the salon wall; **Breezeway** is a passage with a door at each end; **Great
+  hall** is the one room in the middle of a loop. **Make it a loop** turns a line
+  of rooms into one, moving as few doorways as it can and none of the paintings;
+  on a loop, moving a doorway moves the building's corner with it.
   Every change saves as you make it.
 - **Scale:** rooms are sized from each work's real dimensions — the
   `height_cm` / `length_cm` placard fields. A work with no recorded size hangs at

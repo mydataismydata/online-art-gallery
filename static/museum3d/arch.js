@@ -13,7 +13,9 @@
      each bay draws an arch on the side walls), a single barrel with a
      frosted half-round window in each free end wall, or — for the largest
      rooms — a flat ceiling opened in the middle into a tall skylight well
-     edged in LED;
+     edged in LED. In a building with floors one over another (room.sky) a
+     room with another above it has a vault that stays under that floor, and
+     windows are only where the wall is an outside one;
    - a slim plaster cornice where the vault springs, its ledge hiding the
      lamps that wash the vault;
    - oak-board floors and an oak skirting;
@@ -85,23 +87,32 @@ function roomFrame(room) {
    all ask it. */
 function chooseCeiling(room, fr) {
   const W = fr.x1 - fr.x0, D = fr.z1 - fr.z0;
-  const alongX = W >= D;
-  const along = alongX ? W : D, across = alongX ? D : W;
-  const Hs = room.H;
+  let alongX = W >= D, along = alongX ? W : D, across = alongX ? D : W;
+  const Hs = room.H, sky = room.sky, roof = sky && sky.rise != null ? sky.rise : Infinity;
   const area = W * D / 1e4;
   let type;
   if (room.layout === "breezeway") type = "barrel";
-  else if (area > 70 && along / across < 1.45) type = "skylight";
+  else if (sky && room.layout === "hall" && roof === Infinity) type = "skylight";
+  else if (area > 70 && along / across < 1.45 && roof === Infinity) type = "skylight";
   else type = room.i % 3 === 1 ? "barrel" : "groin";
+  // a barrel runs in from an outside wall, whose window lights the length of it
+  if (sky && type === "barrel" && room.layout !== "breezeway") {
+    const free = sky.out.find((k) => !fr.walls[k].doors.length);
+    if (free) {
+      alongX = free === "e" || free === "w";
+      along = alongX ? W : D;
+      across = alongX ? D : W;
+    }
+  }
   const c = { type, alongX, along, across, Hs, a: across / 2, Lh: along / 2,
               A: alongX ? [1, 0, 0] : [0, 0, 1], C: alongX ? [0, 0, 1] : [1, 0, 0],
               ctr: [fr.xc, 0, fr.zc] };
   if (type === "groin") {
     c.bays = Math.max(1, Math.round(along / across));
     c.Lb = along / c.bays;
-    c.R = Math.max(120, Math.min(240, 0.36 * Math.min(across, c.Lb)));
+    c.R = Math.min(roof, Math.max(120, Math.min(240, 0.36 * Math.min(across, c.Lb))));
   } else if (type === "barrel") {
-    c.R = Math.max(140, Math.min(280, 0.42 * across));
+    c.R = Math.min(roof, Math.max(140, Math.min(280, 0.42 * across)));
   } else {
     // a skylit hall stands tall for its width, as the reference's does
     c.Hc = Math.max(Hs + 40, Math.min(640, 0.5 * Math.min(W, D)));
@@ -913,7 +924,7 @@ export function buildRoom(room, opts) {
       });
       buildDoorFill(w, d, room, S, plain, out);
       // exit signs over the ways back toward the entrance (and the front door)
-      if (d.kind === "entry" || d.kind === "front" || d.kind === "stairup" || d.kind === "stairdown") {
+      if (d.out || d.kind === "stairup" || d.kind === "stairdown") {
         // between the surround and the cornice
         const foot = d.oh + (d.stone ? STONE_W : 0), sy = Math.min(foot + 16, yC - CORNICE_H - 11.5);
         if (sy - 9.5 > foot) {
@@ -922,7 +933,7 @@ export function buildRoom(room, opts) {
         }
       }
       // a fire-alarm call point beside the doors that lead out
-      if (d.kind === "entry" || d.kind === "front") {
+      if (d.out) {
         const u = d.uc + d.ow / 2 + (d.stone ? STONE_W : 0) + 34;
         if (u < w.len - 30) {
           const g = new Geo();
@@ -939,11 +950,12 @@ export function buildRoom(room, opts) {
     });
   });
 
-  /* ---- lunettes: a frosted half-round window in each free end wall of a barrel ---- */
+  /* ---- lunettes: a frosted half-round window in each free end wall of a
+     barrel, where there's an outside for it to look on ---- */
   if (c.type === "barrel") {
     Object.values(fr.walls).forEach((w) => {
       const endWall = c.alongX ? (w.id === "e" || w.id === "w") : (w.id === "n" || w.id === "s");
-      if (!endWall || w.doors.length) return;
+      if (!endWall || w.doors.length || (room.sky && !room.sky.out.includes(w.id))) return;
       buildLunette(w, c, plain, out);
     });
   }
@@ -991,11 +1003,13 @@ export function buildRoom(room, opts) {
     wallSurf[w.id].hung.push([box.u0, box.u1, box.v0, box.v1]);
     // its spotlight: hung from the vault (or a flat ceiling's track) about
     // 30° off the vertical from the picture, the museum rule of thumb
+    // (in a hall two storeys high that is further out, up to the skylight)
+    const most = Math.max(260, room.sky && c.type === "skylight" ? (n[0] ? c.mx : c.mz) - 45 : 0);
     let dT = 120, hS = 0;
     for (let k = 0; k < 3; k++) {
       const m = comb(w.O, a, u, n, dT);
       hS = ceilingY(c, m[0], m[2]);
-      dT = Math.max(80, Math.min(260, 0.55 * (hS - cy)));
+      dT = Math.max(80, Math.min(most, 0.55 * (hS - cy)));
     }
     const mount = comb(w.O, a, u, UP, hS, n, dT);
     const yoke = add(mount, [0, -(c.type === "skylight" ? 13 : 10), 0]);

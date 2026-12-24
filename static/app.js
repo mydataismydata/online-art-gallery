@@ -3166,7 +3166,8 @@ function editCollectionDialog(c, onDone) {
    each room's fit. Works arrive via the floor-number keys (1–9) in the
    fullscreen viewer. */
 
-const MU_LAYOUTS = [["normal", "Normal"], ["stacked", "Stacked"], ["breezeway", "Breezeway"]];
+const MU_LAYOUTS = [["normal", "Normal"], ["stacked", "Stacked"], ["breezeway", "Breezeway"],
+                    ["hall", "Great hall"]];
 
 async function saveMuseum(rooms) {
   const r = await api("/api/museum", {
@@ -3214,11 +3215,13 @@ function muRow(w, pin, solo) {
 /* The name a wall goes by in the arrange screen, and the doorway rows that
    sit among the art exactly where the openings sit in the room. */
 const MU_WALL_LONG = { w: "West", n: "North", e: "East", s: "South" };
-function muDoorRow(d, near) {
+function muDoorRow(d, called) {
+  const to = (or) => (called && d.to != null && called(d.to)) || or;
   const what =
     d.kind === "front" ? "the museum's front doors" :
-    d.kind === "entry" ? "doorway in — from " + ((near && near.prev) || "the room before") :
-    d.kind === "exit" ? "doorway on — to " + ((near && near.next) || "the next room") :
+    d.hall ? (d.kind === "exit" ? "doorway to the middle — " : "doorway out — to ") + to("the great hall") :
+    d.kind === "entry" ? "doorway in — from " + to("the room before") :
+    d.kind === "exit" ? "doorway on — to " + to("the next room") :
     d.kind === "stairup" ? (d.closed ? "stairs up (unpaired — closed)" : "stairs up") :
     d.kind === "stairdown" ? (d.closed ? "stairs down (unpaired — closed)" : "stairs down") :
     d.closed ? "extra door (unpaired — closed)" : "extra door — a passage";
@@ -3229,52 +3232,35 @@ function muDoorRow(d, near) {
 /* One room's list, grouped the way the room actually hangs: the walls in
    walk order (West · North · East · South), every doorway a row of its own
    in its true place, and each work under the wall the room gives it. The
-   grouping is computed with the walk's own machinery — slots, geometry,
-   distribution — so the screen and the museum can never disagree. Moving a
-   row onto another wall (or past a doorway, onto the door's other side)
-   pins it there; rows never moved hang free and follow the room. */
-function muRoomBody(room, p, solo, near) {
-  const works = room.works || [];
-  if (!works.length) return '<ol class="arrange marrange"></ol>';
-  const breeze = room.layout === "breezeway";
-  const doorsNS = ((p && p.entry) || "s") === "n" || ((p && p.entry) || "s") === "s";
-  let walls = room.walls || {};
-  if (breeze) {
-    const ok = doorsNS ? { e: 1, w: 1 } : { n: 1, s: 1 };
-    const kept = {};
-    Object.keys(walls).forEach((k) => {
-      if (ok[(walls[k] || "")[0]]) kept[k] = (walls[k] || "")[0];
-    });
-    walls = kept;
-  }
-  const slots = muSlots(works, room.layout, walls);
-  const g = muRoomGeom(slots, room.layout, (p && p.doors) || [], doorsNS);
-  g.slots = slots;
-  g.layout = room.layout;
-  g.doors = (p && p.doors) || [];
-  g.entry = p && p.entry;
-  g.entryOff = 0;
-  const segs = muRoomSegs(g);
-  muDistribute(slots, segs, g.gap);
+   grouping is the walk's own (muSettle), so the screen and the museum can
+   never disagree. Moving a row onto another wall (or past a doorway, onto the
+   door's other side) pins it there; rows never moved hang free and follow the
+   room. `called` names the room a doorway leads to. */
+function muRoomBody(room, p, solo, called) {
+  if (!(room.works || []).length) return '<ol class="arrange marrange"></ol>';
+  const seats = muSettle(room, p).seats;
   let html = "";
   ["w", "n", "e", "s"].forEach((wid) => {
-    const ws = segs.filter((s2) => s2.wall === wid);
-    if (!ws.length) return;              // a breezeway's doored sides hang nothing
+    const on = Object.keys(seats).filter((sid) => sid[0] === wid);
+    if (!on.length) return;              // a breezeway's doored sides hang nothing
     html += '<li class="mwall-h" data-wall="' + wid + '" aria-hidden="true">' +
       MU_WALL_LONG[wid] + " wall</li>";
-    const d = ((p && p.doors) || []).find((dd) => dd.wall === wid);
-    ws.forEach((seg, si) => {
-      if (si > 0 && d) html += muDoorRow(d, near);
-      seg.slots.forEach((slot) => slot.items.forEach((it) => {
+    const doors = p.doors.filter((d) => d.wall === wid);
+    let past = 0;                        // doorways gone by so far on this wall
+    const doorsTo = (k) => { for (; past < k; past++) html += muDoorRow(doors[past], called); };
+    on.forEach((sid) => {
+      doorsTo((+sid[1] || 1) - 1);
+      seats[sid].forEach((slot) => slot.items.forEach((it) => {
         html += muRow(it.work, (room.walls || {})[it.work.id] || "", solo);
       }));
     });
+    doorsTo(doors.length);
   });
   return '<ol class="arrange marrange">' + html + "</ol>";
 }
 
 /* Where a row now sits is what it's pinned to: the wall whose heading is
-   above it — and on a doored wall, which side of the doorway row it landed. */
+   above it — and on a doored wall, which stretch of it between the doorways. */
 function muPinFromPos(row) {
   let wall = "", crossed = 0;
   for (let n = row.previousElementSibling; n; n = n.previousElementSibling) {
@@ -3284,11 +3270,14 @@ function muPinFromPos(row) {
   if (!wall) { row.dataset.pin = ""; return ""; }
   const doored = row.parentElement.querySelector(
     '.mdoor-row[data-wall="' + wall + '"]');
-  row.dataset.pin = doored ? wall + (crossed ? "2" : "1") : wall;
+  row.dataset.pin = doored ? wall + (crossed + 1) : wall;
   return row.dataset.pin;
 }
 
 const MU_OPP = { n: "s", s: "n", e: "w", w: "e" };
+const MU_CW = { n: "e", e: "s", s: "w", w: "n" };     // the next wall on, clockwise
+// which way the walk reads a wall: along the compass axis (x east, z south) or against it
+const MU_RUN = { n: 1, e: 1, s: -1, w: -1 };
 const MU_WALL_NAME = { n: "north", s: "south", e: "east", w: "west" };
 
 /* The wall-paint control a room's header carries: a colour well holding the
@@ -3303,48 +3292,56 @@ function muPaintCtl(color) {
   );
 }
 
-function muRoomSection(room, p, i, nrooms, floor, floors, near) {
-  const breeze = room.layout === "breezeway";
-  const entry = p.entry || "s";
+/* One room of the storey on screen. `at` tells its place there: its number i,
+   its place k among the n rooms walked one after another (-1 for the great
+   hall, which stands in their middle), the storey, how many there are, what
+   the rooms are called, and on a loop how it bends (museumArrangeView). */
+function muRoomSection(room, p, at) {
+  const { i, k, n: count, floor, floors } = at;
+  const breeze = room.layout === "breezeway", hall = k < 0, last = k === count - 1;
   const seg = MU_LAYOUTS.map(([v, label]) =>
     '<button class="seg-btn' + (room.layout === v ? " on" : "") +
-    '" type="button" data-layout="' + v + '">' + label + "</button>").join("");
+    '" type="button" data-layout="' + v + '"' +
+    (v === "hall" ? ' title="The great hall: two storeys high, in the middle of a floor that comes round in a loop"' : "") +
+    ">" + label + "</button>").join("");
   // Which of this room's own walls holds the doorway onward. The compass is
-  // absolute — north is north in every room — and only the wall this room
-  // was entered through is spoken for. A breezeway doesn't choose: the way
-  // out faces the way in.
-  const exit = p.exit || (breeze ? MU_OPP[entry] : (room.exit || "n"));
-  const doorSeg = i < nrooms - 1
-    ? '<span class="tiny mroom-via-l">door to next on</span>' +
-      (breeze
-        ? '<div class="seg" role="group" aria-label="Where the doorway onward sits">' +
-          '<button class="seg-btn seg-via on" type="button" disabled ' +
-          'title="A breezeway passes straight through: its onward door faces the one it was entered by">' +
-          exit.toUpperCase() + "</button></div>"
-        : '<div class="seg" role="group" aria-label="Which wall holds the doorway to the next room">' +
-          [["w", "W"], ["n", "N"], ["e", "E"], ["s", "S"]].map(([v, label]) =>
-            v === entry && (i > 0 || p.front)
-              ? '<button class="seg-btn seg-via" type="button" disabled ' +
-                'title="' + (i === 0
-                  ? "The south wall holds the museum's front door"
-                  : "The " + MU_WALL_NAME[v] + " wall holds the door back to the room before") + '">' +
-                label + "</button>"
-              : '<button class="seg-btn seg-via' + (exit === v ? " on" : "") +
-                '" type="button" data-exit="' + v + '" title="The doorway onward sits on this room\'s ' +
-                MU_WALL_NAME[v] + ' wall">' + label + "</button>"
-          ).join("") + "</div>")
-    : "";
+  // absolute — north is north in every room — and only the walls that lead
+  // back, or out, are spoken for. A breezeway doesn't choose: the way out
+  // faces the way in. A floor's last room may lead back to its first, and
+  // that closes the loop; on a loop a doorway goes only where it stays closed.
+  const exit = hall ? "" : last ? room.exit || "" : p.exit || "n";
+  const why = (v) =>
+    breeze && !last ? "A breezeway passes straight through: its onward door faces the one it was entered by" :
+    !v || v === exit ? "" :
+    v === p.entry ? "The " + MU_WALL_NAME[v] + " wall holds the door back to the room before" :
+    p.front && v === "s" ? "The south wall holds the museum's front door" :
+    at.bend && !at.bend(k, v) ? "A doorway here would break the loop" : "";
+  const doorBtn = (v) => {
+    const no = why(v);
+    return '<button class="seg-btn seg-via' + (v === exit ? " on" : "") + '" type="button"' +
+      (no ? " disabled" : ' data-exit="' + v + '"') + ' title="' + (no ||
+        (!v ? "This room is the end of its floor"
+            : "The doorway " + (last ? "back to the first room" : "onward") + " sits on this room's " +
+              MU_WALL_NAME[v] + " wall" + (at.bend && v !== exit ? " — the loop's corner moves with it" : ""))) +
+      '">' + (v ? v.toUpperCase() : "none") + "</button>";
+  };
+  const doorSeg = hall || (last && count < 4) ? "" :
+    '<span class="tiny mroom-via-l">' + (last ? "door back to the first room on" : "door to next on") + "</span>" +
+    '<div class="seg" role="group" aria-label="Which wall holds the doorway to the ' + (last ? "first" : "next") + ' room">' +
+    (last ? doorBtn("") : "") +
+    (breeze ? [MU_OPP[p.entry] || "n"] : ["w", "n", "e", "s"]).map(doorBtn).join("") + "</div>";
   // The room's optional second opening. Cardinal doors pair with another
   // extra door on the same storey into a passage; up and down pair across
-  // the storeys into a staircase; unpaired ones stand closed.
+  // the storeys into a staircase; unpaired ones stand closed. On a loop, one
+  // toward the middle opens on the great hall.
   const d2 = room.door2 || "";
-  const door2 = breeze ? "" :
+  const door2 = breeze || hall ? "" :
     '<label class="tiny mroom-d2l">extra door<select class="mdoor2" ' +
-    'title="A second opening for this room: a cardinal wall pairs with another extra door on this storey (a passage); Up and Down pair across storeys (a staircase)">' +
+    'title="A second opening for this room: a cardinal wall pairs with another extra door on this storey (a passage), or opens on the great hall if that is where it leads; Up and Down pair across storeys (a staircase)">' +
     [["", "none"], ["w", "W"], ["n", "N"], ["e", "E"], ["s", "S"],
      ["up", "Up"], ["down", "Down"]].map(([v, label]) =>
       '<option value="' + v + '"' + (d2 === v ? " selected" : "") + ">" +
-      label + "</option>").join("") + "</select></label>";
+      label + (at.toHall && v && v === p.core ? " — great hall" : "") + "</option>").join("") + "</select></label>";
   // What the plan actually gave this room, stairs-wise.
   const badges = (p.doors || []).filter((d) =>
     d.kind === "stairup" || d.kind === "stairdown").map((d) =>
@@ -3353,20 +3350,21 @@ function muRoomSection(room, p, i, nrooms, floor, floors, near) {
     (d.closed ? " (closed)" : "") + "</span>").join("");
   const n = room.works.length;
   // An empty room can simply go — as long as it isn't the museum's last.
-  const drop = n === 0 && (nrooms > 1 || floors > 1)
+  const drop = n === 0 && (at.rooms > 1 || floors > 1)
     ? '<button class="linkbtn mroom-merge" type="button">remove room</button>' : "";
   // The room's own place in the walk: one step earlier, one step later —
   // and past the end of its storey, onto the next one. The impossible ends
   // grey instead of vanishing, so the header doesn't reflow room to room.
-  const upX = i === 0 && floor === 0;
-  const dnX = i === nrooms - 1 && floor === floors - 1;
+  const upX = hall || (k === 0 && floor === 0);
+  const dnX = hall || (last && floor === floors - 1);
+  const still = "The great hall stays in the middle";
   const moves =
     '<span class="mroom-move">' +
     '<button class="arow-btn mroom-up" type="button"' + (upX ? " disabled" : "") +
-    ' title="' + (i === 0 ? "Move this room down to Floor " + floor
+    ' title="' + (hall ? still : k === 0 ? "Move this room down to Floor " + floor
                           : "Move this room one earlier in the walk") + '">↑</button>' +
     '<button class="arow-btn mroom-down" type="button"' + (dnX ? " disabled" : "") +
-    ' title="' + (i === nrooms - 1 ? "Move this room up to Floor " + (floor + 2)
+    ' title="' + (hall ? still : last ? "Move this room up to Floor " + (floor + 2)
                                    : "Move this room one later in the walk") + '">↓</button></span>';
   return (
     '<section class="mroom" data-layout="' + esc(room.layout) +
@@ -3382,7 +3380,7 @@ function muRoomSection(room, p, i, nrooms, floor, floors, near) {
       '<div class="seg" role="group" aria-label="Room fit">' + seg + "</div>" +
       muPaintCtl(room.color) + doorSeg + door2 + badges + drop +
       "</header>" +
-      muRoomBody(room, p, false, near) +
+      muRoomBody(room, p, false, at.called) +
       (n ? "" : '<p class="mroom-empty tiny">Empty — drag paintings in.</p>') +
     "</section>"
   );
@@ -3408,7 +3406,7 @@ function muSecRoom(sec, floor) {
   return {
     work_ids: [...sec.querySelectorAll(".arow")].map((r) => r.dataset.id),
     walls: walls,
-    exit: sec.dataset.exit || "n",
+    exit: sec.dataset.exit || "",
     layout: sec.dataset.layout,
     name: name ? name.value.trim() : "",
     color: paint && paint.value !== MU_WALL_DEFAULT ? paint.value : "",
@@ -3436,8 +3434,10 @@ function muSerialize() {
 let MU_ARRANGE = null;
 async function muSaveArrangement(rerender, rooms) {
   const t = MU_ARRANGE;
+  rooms = rooms || muSerialize();
+  if (MU_ARRM) rooms = muKeepLoops(rooms, MU_ARRM.rings);
   try {
-    await t.save(rooms || muSerialize());
+    await t.save(rooms);
     if (rerender) t.rerender();
   } catch (e) {
     toast(e.message);
@@ -3451,10 +3451,21 @@ async function muSaveArrangement(rerender, rooms) {
 function muEmptyRoomEl(layout) {
   const ns = document.createElement("section");
   ns.className = "mroom";
-  ns.dataset.layout = layout || "normal";
+  ns.dataset.layout = layout && layout !== "hall" ? layout : "normal";
   ns.innerHTML = '<ol class="arrange marrange"></ol>';
   return ns;
 }
+
+/* The rooms on screen that are walked one after another: all but the great
+   hall, which stands in the middle of them. */
+function muChained() {
+  const all = [...document.querySelectorAll("#mrooms .mroom")];
+  const hall = all.length > 1 && all.find((s) => s.dataset.layout === "hall");
+  return all.filter((s) => s !== hall);
+}
+
+/* Is the storey on screen a loop? */
+const muLooped = () => !!(MU_ARRM && MU_ARRM.rings[MU_ARRM.floor]);
 
 /* The collections arrange, taught about several lists: a painting dragged by its
    handle moves within its room, into another room, or into an empty one. */
@@ -3529,13 +3540,13 @@ function wireMuseumArrange(container) {
     if ((btn.classList.contains("mroom-up") ||
          btn.classList.contains("mroom-down")) && sec) {
       // A whole room moves one place in the walk, taking its works, name,
-      // paint and fit with it. Its doorway is another matter: the chain is
-      // re-read from the top on save, and any room whose chosen exit now
-      // faces the wall it's entered by is handed a different one — so the
-      // screen redraws to show where the doors actually ended up.
+      // paint and fit with it. In a line of rooms it takes its doorway too:
+      // the chain is re-read from the top on save, and any room whose chosen
+      // exit now faces the wall it's entered by is handed a different one —
+      // so the screen redraws to show where the doors actually ended up.
       const up = btn.classList.contains("mroom-up");
-      const near = up ? sec.previousElementSibling : sec.nextElementSibling;
-      if (!near || !near.classList.contains("mroom")) {
+      const on = muChained(), near = on[on.indexOf(sec) + (up ? -1 : 1)], ring = muLooped();
+      if (!near) {
         // Past the end of the storey: the room rides the stairs — down to
         // the end of the floor below, up to the head of the floor above.
         // The serialized list is floor-major, so changing the room's floor
@@ -3548,14 +3559,25 @@ function wireMuseumArrange(container) {
         const at = MU_ARRM.rooms.filter((r) => r.floor < f).length +
           [...container.querySelectorAll(".mroom")].indexOf(sec);
         rooms[at].floor = to;
+        // On a loop it goes straight on, and the stairs belong to the building.
+        if (ring || MU_ARRM.rings[to]) rooms[at].exit = rooms[at].door2 = "";
         muSaveArrangement(true, rooms);
         return;
       }
+      // Round a loop the doorways are the building's: they stay where they
+      // stand, and the rooms change places behind them.
+      const d2 = (s) => s.querySelector(".mdoor2");
+      const doors = on.map((s) => [s.dataset.exit || "", d2(s) ? d2(s).value : s.dataset.door2 || ""]);
       if (up) near.before(sec); else near.after(sec);
+      if (ring) muChained().forEach((s, k) => {
+        s.dataset.exit = doors[k][0];
+        s.dataset.door2 = doors[k][1];
+        if (d2(s)) d2(s).value = doors[k][1];
+      });
       // A passage must still pass INTO something: whichever room the move
       // left standing last, if it's a breezeway it grows a room beyond it.
-      const last = container.querySelector(".mroom:last-child");
-      if (last && last.dataset.layout === "breezeway") last.after(muEmptyRoomEl());
+      const last = muChained().pop();
+      if (!ring && last && last.dataset.layout === "breezeway") last.after(muEmptyRoomEl());
       muSaveArrangement(true);
     } else if (btn.classList.contains("mroom-paint-reset") && sec) {
       const inp = sec.querySelector(".mroom-color");
@@ -3563,20 +3585,35 @@ function wireMuseumArrange(container) {
       inp.value = MU_WALL_DEFAULT;
       muSaveArrangement(false);
     } else if (btn.classList.contains("seg-via") && sec) {
-      if (!btn.dataset.exit || sec.dataset.exit === btn.dataset.exit) return;
-      sec.dataset.exit = btn.dataset.exit;
+      const v = btn.dataset.exit, on = muChained();
+      if (v == null || (sec.dataset.exit || "") === v) return;
+      sec.dataset.exit = v;
+      if (muLooped()) {
+        // A doorway moved on a loop moves the corner, and rooms beside it
+        // follow. Taking the last room's away opens the loop, and that is meant.
+        if (v) MU_ARRM.bend(on.indexOf(sec), v).forEach((e, k) => { on[k].dataset.exit = e; });
+        else MU_ARRM.rings[MU_ARRM.floor] = null;
+      }
       // Re-render: every room below may find a different wall spoken for.
       muSaveArrangement(true);
     } else if (btn.classList.contains("seg-btn") && sec) {
       if (sec.dataset.layout === btn.dataset.layout) return;
       const was = sec.dataset.layout;
       sec.dataset.layout = btn.dataset.layout;
-      if (btn.dataset.layout === "breezeway" || was === "breezeway") {
+      const shapes = ["breezeway", "hall"];
+      if (shapes.includes(btn.dataset.layout) || shapes.includes(was)) {
         // Becoming a breezeway forces the exit opposite the entry and narrows
         // the wall pickers (leaving one restores them) — the section has to be
         // redrawn either way. And a passage must pass INTO something: a
-        // breezeway at the end of the museum grows an empty room beyond it.
-        if (btn.dataset.layout === "breezeway" && !sec.nextElementSibling) {
+        // breezeway at the end of a line of rooms grows an empty one beyond
+        // it. The great hall steps out of the walk's order into the middle,
+        // one to a floor; a room that was the hall takes its place in the walk.
+        if (btn.dataset.layout === "hall") {
+          container.querySelectorAll('.mroom[data-layout="hall"]').forEach((s) => {
+            if (s !== sec) s.dataset.layout = "normal";
+          });
+        }
+        if (btn.dataset.layout === "breezeway" && !muLooped() && muChained().pop() === sec) {
           sec.after(muEmptyRoomEl());
         }
         muSaveArrangement(true);       // the server fixes the exit; re-render shows it
@@ -3697,6 +3734,7 @@ async function museumArrangeView(keepScroll) {
   if (!MU_ARRM || !keepScroll) MU_ARRM = { floor: 0 };
   MU_ARRM.floor = Math.min(MU_ARRM.floor, floors - 1);
   MU_ARRM.floors = floors;
+  MU_ARRM.rings = FP.rings;
   MU_ARRM.rooms = all.map((r) => ({
     work_ids: r.works.map((w) => w.id), walls: r.walls || {},
     exit: r.exit, layout: r.layout, name: r.name || "",
@@ -3739,22 +3777,64 @@ async function museumArrangeView(keepScroll) {
       "next. Type over the heading to name a room; the paint well " +
       "recolours its walls (↺ takes back the grey). <b>Normal</b> hangs " +
       "close and small pieces pair up; <b>Stacked</b> is the salon wall; " +
-      "<b>Breezeway</b> is a passthrough hall. Every room but its floor's " +
-      "last picks which wall holds the doorway onward; <b>extra door</b> " +
-      "gives a room a second opening — two extra cardinal doors on one " +
-      "storey join into a passage, and <b>Up</b> pairs with a <b>Down</b> " +
-      "above into a staircase (a floor with no stair grows one in its " +
-      "last room). Add works from any painting's fullscreen view: press " +
+      "<b>Breezeway</b> is a passthrough hall. Every room picks which wall " +
+      "holds the doorway onward. A floor whose last room leads back to its " +
+      "first is a <b>loop</b>: its rooms stand round the four sides of a " +
+      "building, floor above floor inside the same outside walls. On a loop, " +
+      "moving a doorway moves the corner with it, and moving a room leaves " +
+      "the doorways where they stand. The <b>Great hall</b> rises two " +
+      "storeys high in the middle of a loop. <b>Extra door</b> gives a room " +
+      "a second opening: toward the middle of a loop it opens on the great " +
+      "hall; on a floor that is a line of rooms two of them join into a " +
+      "passage; and <b>Up</b> pairs with a <b>Down</b> above into a " +
+      "staircase (floors with no stair between them grow one). " +
+      "Add works from any painting's fullscreen view: press " +
       "the floor's number (<b>1</b>–<b>9</b>) and it hangs at the end of " +
       "that storey — a number the museum doesn't have lands on Floor 1.");
   // Doorway rows name their neighbours the way the walk's signage does: the
   // room's given name, or its number on this storey while it has none.
-  const lbl = (i) => mine[i] && (mine[i][0].name || "Room " + (i + 1));
+  const called = (gi) => {
+    const i = mine.findIndex((q) => q[1] === gi);
+    return i < 0 ? "" : mine[i][0].name || "Room " + (i + 1);
+  };
+  const ring = FP.rings[f], idxs = mine.map((q) => q[1]);
+  // This floor led round by these ways on, every loop there is still a loop.
+  const led = (to) => {
+    const rings = to ? muFloorPlan(muLed(all, idxs, to)).rings : [];
+    return rings[f] && FP.rings.every((R, j) => !R || rings[j]) ? rings[f].exits : null;
+  };
+  // Move one doorway on a loop: the rooms on to the next corner, or back to
+  // the last, lead the same way, and that corner is moved. Gives everyone's
+  // way on, or null where the loop wouldn't close.
+  MU_ARRM.bend = ring && ((k, v) => {
+    const now = ring.exits, n = now.length;
+    for (const step of [1, n - 1]) {
+      const to = now.slice();
+      for (let j = k; to[j] === now[k]; j = (j + step) % n) to[j] = v;
+      const next = led(to);
+      if (next && next[k] === v) return next;
+    }
+    return null;
+  });
+  const mid = mine.length > 1 ? mine.findIndex((q) => q[0].layout === "hall") : -1;
+  const walked = mine.length - (mid >= 0 ? 1 : 0);
+  let k = 0;
   const sections = mine.map(([r, gi], i) =>
-    muRoomSection(r, FP.plan[gi], i, mine.length, f, floors,
-                  { prev: i > 0 ? lbl(i - 1) : "", next: lbl(i + 1) || "" }));
+    muRoomSection(r, FP.plan[gi], {
+      i: i, k: i === mid ? -1 : k++, n: walked, rooms: mine.length, floor: f, floors: floors,
+      toHall: !!ring && ring.hall >= 0, called: called, bend: MU_ARRM.bend }));
+  // Whether this floor comes round, and if it doesn't, the way to make it.
+  const round = ring ? null : led(muBend(all, idxs, !f));
+  const loop = (ring
+    ? "↻ This floor is a loop: its last room opens on its first." +
+      (floors > 1 && FP.rings.every(Boolean) ? " Every floor stands inside the same outside walls." : "")
+    : round ? 'This floor is a line of rooms. <button class="linkbtn" id="mfloor-bend" type="button" ' +
+      'title="Moves as few doorways as it can to bring the last room back to the first">Make it a loop</button>' : "") +
+    (mid >= 0 && !ring ? " The great hall needs a loop to stand in" +
+      (walked < 4 ? ", with four rooms or more round it." : ".") : "");
   app.innerHTML = page(
     head + tabs +
+    (loop ? '<p class="tiny mfloor-loop">' + loop + "</p>" : "") +
     '<div id="mrooms">' +
     sections.join("") +
     "</div>" +
@@ -3773,10 +3853,15 @@ async function museumArrangeView(keepScroll) {
   const add = document.querySelector(".mfloor-add");
   if (add) add.addEventListener("click", () => {
     const rooms = muSerialize();
-    rooms.push({ work_ids: [], walls: {}, exit: "n", layout: "normal",
+    rooms.push({ work_ids: [], walls: {}, exit: "", layout: "normal",
                  name: "", color: "", floor: floors, door2: "" });
     MU_ARRM.floor = floors;
     muSaveArrangement(true, rooms);
+  });
+  const bend = $("#mfloor-bend");
+  if (bend) bend.addEventListener("click", () => {
+    muChained().forEach((s, j) => { s.dataset.exit = round[j]; });
+    muSaveArrangement(true);
   });
   $("#mroom-add").addEventListener("click", () => {
     $("#mrooms").appendChild(muEmptyRoomEl());
@@ -3888,8 +3973,14 @@ const MU_WALL_DEFAULT = "#e2e1dd";
 // A staircase between storeys (museum3d/stairs.js builds it): floor to
 // floor, risers per flight, the going of a tread, the floor before the
 // first flight, the half landing's depth, a flight's width, the well
-// between the flights.
+// between the flights. A taller storey climbs in more steps, not steeper ones.
 const MU_STAIR = { FF: 460, N: 13, T: 28, F0: 115, LD: 130, FW: 125, G: 16 };
+const muStairTo = (FF) => Object.assign({}, MU_STAIR, { FF: FF, N: Math.round(FF / 2 / 17.7) });
+// A building whose floors stand one on another (muRaise): the least height
+// from floor to floor, what lies between a vault's crown and the boards over
+// it, the least rise a vault under a floor is left, and the shortest side a
+// room may have.
+const MU_STOREY = 640, MU_SLAB = 45, MU_RISE = 150, MU_LEAST = 520;
 
 // Walking by hand: the room follows your pointer — sideways turns you, up and
 // down walks you — on a mouse exactly as on a finger.
@@ -3901,7 +3992,7 @@ const MU = {
   active: false, raf: 0, rooms: [], arts: [], ri: 0,
   cam: { x: 0, z: 0, yaw: 0, zoom: 1, lift: 0, pitch: 0 },
   vel: { f: 0, t: 0 }, keys: {}, glide: null, place: null,
-  last: 0, nearTs: 0, gl: null, plan: null,
+  last: 0, nearTs: 0, gl: null, plan: null, stair: null, shell: null,
   pinch: null, points: new Map(),
   clip: null, drag: null, targets: [], map: null,
 };
@@ -3953,103 +4044,320 @@ function muSlots(works, layout, walls) {
   return slots;
 }
 
+/* Does this storey's chain of rooms come home? It does when its last room
+   leads on, back to the first, and the ways on turn always the same way,
+   through four corners in all: the rooms then stand round the four sides of a
+   building, and walking on brings you back to where you began. The room hung
+   as the great hall stands inside the ring, not in it. Null for a storey that
+   is only a line of rooms. */
+function muRing(rooms, idxs, ground) {
+  const list = muWalked(rooms, idxs), n = list.length;
+  const hall = list.length < idxs.length ? idxs.find((i) => !list.includes(i)) : -1;
+  let entry = n > 3 && MU_OPP[rooms[list[n - 1]].exit];
+  if (!entry || (ground && entry === "s")) return null;
+  const exits = [];
+  for (const i of list) {
+    let ex = rooms[i].exit;
+    if (rooms[i].layout === "breezeway" || !MU_OPP[ex] || ex === entry) ex = MU_OPP[entry];
+    exits.push(ex);
+    entry = MU_OPP[ex];
+  }
+  if (exits[n - 1] !== rooms[list[n - 1]].exit || (ground && exits[0] === "s")) return null;
+  let turns = 0;
+  for (let k = 0; k < n; k++) {
+    const was = exits[(k + n - 1) % n], now = exits[k];
+    if (was === now) continue;
+    const t = MU_CW[was] === now ? 1 : -1;
+    if (turns * t < 0) return null;
+    turns += t;
+  }
+  if (Math.abs(turns) !== 4) return null;
+  // the outside of the building is on your left hand going round clockwise
+  const outer = (h) => (turns > 0 ? MU_OPP[MU_CW[h]] : MU_CW[h]);
+  const sides = exits.map((h, k) => [outer(exits[(k + n - 1) % n]), outer(h)]);
+  // the front door is in an outside wall, and the great hall needs a room with
+  // a wall toward the middle to open off
+  if (ground && !sides[0].includes("s")) return null;
+  if (hall >= 0 && !list.some((i, k) => sides[k][0] === sides[k][1] && rooms[i].layout !== "breezeway")) return null;
+  return { rooms: list, exits: exits, sides: sides, turn: turns / 4, hall: hall };
+}
+
+/* The rooms of a storey that are walked one after another: all but the great
+   hall, which stands in the middle of them. */
+function muWalked(rooms, idxs) {
+  const hall = idxs.find((i) => rooms[i].layout === "hall");
+  return idxs.filter((i) => i !== hall);
+}
+
+/* The rooms again, one storey's ways on set to these. */
+function muLed(rooms, idxs, exits) {
+  const out = rooms.slice();
+  muWalked(rooms, idxs).forEach((i, k) => { out[i] = Object.assign({}, rooms[i], { exit: exits[k] }); });
+  return out;
+}
+
+/* The ways on that bring a storey's rooms round in a loop while moving as few
+   doorways as can be; a room without a way on goes straight. `turn` is the
+   way round, 1 for clockwise and -1 against it, or either if it isn't given.
+   Null where these rooms make no loop. */
+function muBend(rooms, idxs, ground, turn) {
+  const list = muWalked(rooms, idxs), n = list.length;
+  if (n < 4) return null;
+  const want = list.map((i) => rooms[i].exit), lane = list.map((i) => rooms[i].layout === "breezeway");
+  want.forEach((w, k) => { if (!MU_OPP[w]) want[k] = want[(k + n - 1) % n]; });
+  let best = null;
+  (turn ? [turn] : [1, -1]).forEach((t) => Object.keys(MU_CW).forEach((first) => {
+    // Between its corners the loop has four headings, and may come to its
+    // first one again before it is back at the first room. For each: the
+    // cheapest way to be walking it at room k, a breezeway turning no corner.
+    const heads = [first];
+    while (heads.length < 5) { const h = MU_CW[heads[heads.length - 1]]; heads.push(t > 0 ? h : MU_OPP[h]); }
+    const cost = (k, h) => (h === want[k] ? 0 : 1);
+    let on = heads.map((h, r) => (r ? null : { cost: cost(0, h), exits: [h] }));
+    for (let k = 1; k < n; k++) {
+      on = heads.map((h, r) => {
+        const turned = r && !lane[k] ? on[r - 1] : null, was = on[r];
+        const from = turned && (!was || turned.cost < was.cost) ? turned : was;
+        return from && { cost: from.cost + cost(k, h), exits: from.exits.concat(h) };
+      });
+    }
+    [on[4], lane[0] ? null : on[3]].forEach((way) => {
+      // the front door has the first room's south wall, and that's an outside one
+      const last = way && way.exits[n - 1], shut = first === "s" || last === "n" ||
+        (first === last && first !== (t > 0 ? "w" : "e"));
+      if (way && !(ground && shut) && (!best || way.cost < best.cost)) best = way;
+    });
+  }));
+  return best && muRing(muLed(rooms, idxs, best.exits), idxs, ground) ? best.exits : null;
+}
+
+/* A loop stays a loop when a room comes, goes or changes shape: where the only
+   room on one side of the building has gone, the others close up round the
+   four corners again. `was` holds each storey's ring as it stood before. */
+function muKeepLoops(rooms, was) {
+  was.forEach((ring, f) => {
+    const idxs = rooms.map((r, i) => i).filter((i) => (rooms[i].floor || 0) === f);
+    if (!ring || !idxs.length || muRing(rooms, idxs, !f)) return;
+    const to = muBend(rooms, idxs, !f, ring.turn);
+    if (to) rooms = muLed(rooms, idxs, to);
+  });
+  return rooms;
+}
+
+/* The rooms along one side of a ring, from its west or north end. */
+function muSide(ring, side) {
+  const n = ring.rooms.length, on = [];
+  let k = ring.sides.findIndex((q) => q[0] !== side && q[1] === side);
+  const heading = ring.exits[k];
+  do on.push(ring.rooms[k]); while (ring.sides[k][1] === side && (k = (k + 1) % n, true));
+  return heading === "w" || heading === "n" ? on.reverse() : on;
+}
+
 /* The whole building read once: which storey each room stands on, how each
    floor chains its rooms, and every opening every room carries — the shared
    doorways of the chain, the ground floor's front doors, the extra door a
-   room declares, and the stairways that join the storeys. Stairs and paired
-   extra doors are PORTALS: passing one lands you at its partner. A declared
-   "up" pairs with the first "down" on the floor above; two extra cardinal
-   doors on one floor pair into a passage; an unpaired extra door stands
-   closed. A floor left without a declared stair grows one in its last room,
-   arriving at the south wall of the floor above's first — so the storeys are
-   always joined. The walk and the arrange screen both read this, so what you
-   arrange is what you walk. */
+   room declares, and the stairways that join the storeys. A floor whose last
+   room leads back to its first is a ring (muRing), and rings stand one on
+   another as a real building does (muRaise). There the stairs rise in the
+   middle, off a room that faces it on both floors, and so does the great
+   hall: it opens off the first such room, and off any other whose extra door
+   is on the wall toward it, if the stairs leave it room. `behind` lists what
+   stands there behind each side's rooms, from the west or north end.
+   On a floor that is only a line of rooms, stairs and paired extra doors are
+   PORTALS: passing one lands you at its partner. A declared "up" pairs with
+   the first "down" on the floor above; two extra cardinal doors on one floor
+   pair into a passage; an unpaired extra door stands closed. A floor left
+   without a declared stair grows one, so the storeys are always joined. The
+   walk and the arrange screen both read this, so what you arrange is what you
+   walk. */
 function muFloorPlan(rooms) {
   const plan = rooms.map((r) => ({
     floor: 0, entry: null, exit: null, front: false, doors: [],
-    door2: r.door2 || "" }));
+    sides: null, core: null, hall: false, door2: r.door2 || "" }));
   const byFloor = [];
   rooms.forEach((r, i) => {
     const f = r.floor || 0;
     (byFloor[f] = byFloor[f] || []).push(i);
   });
   const floors = byFloor.filter((a) => a && a.length);
-  const door = (wall, kind, big) => ({
-    wall: wall, ow: big ? MU_FRONT_W : MU_DOOR_W,
-    oh: big ? MU_FRONT_H : MU_DOOR_H, kind: kind });
+  const door = (wall, kind, to) => {
+    const big = kind === "front";
+    return { wall: wall, ow: big ? MU_FRONT_W : MU_DOOR_W,
+             oh: big ? MU_FRONT_H : MU_DOOR_H, kind: kind, to: to == null ? null : to };
+  };
+  const rings = floors.map((idxs, fi) => muRing(rooms, idxs, fi === 0));
+  // Between two floors a stair stands behind a room on each, one over the
+  // other; a loop that gives it no place is no storey of a building.
+  const cores = (ring) => ring.sides.filter((q, k) => q[0] === q[1] && rooms[ring.rooms[k]].layout !== "breezeway").map((q) => q[0]);
+  if (floors.length > 1) rings.forEach((ring, f) => {
+    const under = ring && (f && rings[f - 1] ? cores(rings[f - 1]) : ["n", "e", "s", "w"]);
+    if (ring && !cores(ring).some((k) => under.includes(k))) rings[f] = null;
+  });
   floors.forEach((idxs, fi) => {
-    let entry = "s";
-    idxs.forEach((ri, k) => {
+    idxs.forEach((ri) => { plan[ri].floor = fi; });
+    const ring = rings[fi], list = ring ? ring.rooms : idxs, n = list.length;
+    let entry = ring ? MU_OPP[ring.exits[n - 1]] : fi ? null : "s";
+    list.forEach((ri, k) => {
       const p = plan[ri], r = rooms[ri];
-      p.floor = fi;
       p.front = fi === 0 && k === 0;
-      p.entry = k > 0 ? entry : null;
-      let ex = r.exit;
-      if (r.layout === "breezeway") ex = MU_OPP[entry];
-      else if (!MU_OPP[ex] || ex === entry) ex = ["n", "e", "s", "w"].find((w) => w !== entry);
-      p.exit = k < idxs.length - 1 ? ex : null;
-      if (p.front) p.doors.push(door("s", "front", true));
-      if (p.entry) p.doors.push(door(p.entry, "entry"));
-      if (p.exit) p.doors.push(door(p.exit, "exit"));
+      p.entry = ring || k > 0 ? entry : null;
+      let ex = ring ? ring.exits[k] : r.exit;
+      if (r.layout === "breezeway" || !MU_OPP[ex] || ex === entry) ex = MU_OPP[entry] || "n";    // straight on
+      p.exit = ring || k < n - 1 ? ex : null;
+      if (ring) {
+        p.sides = ring.sides[k];
+        if (p.sides[0] === p.sides[1]) p.core = MU_OPP[p.sides[0]];
+      }
+      if (p.front) p.doors.push(door("s", "front"));
+      if (p.entry) p.doors.push(door(p.entry, "entry", list[(k + n - 1) % n]));
+      if (p.exit) p.doors.push(door(p.exit, "exit", list[(k + 1) % n]));
       entry = MU_OPP[ex];
     });
   });
   const taken = (p, w) => p.doors.some((d) => d.wall === w);
-  const free = (p) => ["n", "e", "w", "s"].find((w) => !taken(p, w));
   // A breezeway hangs nothing beside its two doors and hosts no third.
-  const may = (i) => rooms[i].layout !== "breezeway";
+  const may = (i) => rooms[i].layout !== "breezeway" && !plan[i].hall;
+  const paired = {};
+  rings.forEach((ring) => { if (ring && ring.hall >= 0) plan[ring.hall].hall = true; });
+  /* What stands in the middle of a building, stairs and great halls: from
+     which storey up to which, and the rooms it opens on by the side they are
+     on (at). Two on the same storey stand one after the other along a side
+     they share, in the order of their rooms; one that opens on the wing at an
+     end of the side is the first or the last there. */
+  const middle = [], SIDES = ["n", "e", "s", "w"];
+  const place = (i) => { const on = muSide(rings[plan[i].floor], plan[i].sides[0]); return on.indexOf(i) / on.length; };
+  const says = (a, b, side) => {
+    const out = new Set(), first = side === "n" || side === "s" ? "w" : "n", last = MU_OPP[first];
+    a.at[side].forEach((i) => b.at[side].forEach((j) => {
+      if (i !== j && plan[i].floor === plan[j].floor) out.add(place(i) < place(j) ? -1 : 1);
+    }));
+    if (a.at[first] || b.at[last]) out.add(-1);
+    if (a.at[last] || b.at[first]) out.add(1);
+    return out;
+  };
+  const lineUp = (all, side) => {
+    // left to itself a stair goes to the nearer end of the building, which
+    // leaves the hall the wider part of the middle
+    const near = (t) => { if (t.hall != null) return 0; const p = place(t.at[side][0]); return p < 0.5 ? p - 1 : p; };
+    const left = all.filter((t) => t.at[side]).sort((a, b) => near(a) - near(b)), out = [];
+    while (left.length) {
+      const k = left.findIndex((t) => left.every((u) =>
+        u === t || t.from > u.to || u.from > t.to || !says(t, u, side).has(1)));
+      if (k < 0) return null;              // no order will do
+      out.push(left.splice(k, 1)[0]);
+    }
+    return out;
+  };
+  const fits = (one) => SIDES.every((k) => lineUp(middle.concat(one), k));
+  // Where a stair may stand: in a ring, on the wall toward the middle.
+  const free = (p) => (p.sides ? p.core : ["n", "e", "w", "s"].find((w) => !taken(p, w)));
+  const stairs = (i, j) => ({ pi: pairs.length, from: plan[i].floor, to: plan[j].floor, at: { [plan[i].sides[0]]: [i, j] } });
+  const join = (i, j) => {
+    const p = plan[i], q = plan[j];
+    return !!free(p) && !!free(q) && (!p.sides || !q.sides || (p.core === q.core && fits(stairs(i, j))));
+  };
   const pairs = [];
   const link = (i, j, di, dj) => {
     di.pi = dj.pi = pairs.length;
     di.end = "a"; dj.end = "b";
     plan[i].doors.push(di);
     plan[j].doors.push(dj);
-    pairs.push({ a: i, b: j });
+    // one stair hall serves both doors when they stand one above the other
+    const over = di.kind === "stairup" && !!plan[i].sides && !!plan[j].sides;
+    if (over) middle.push(stairs(i, j));
+    pairs.push({ a: i, b: j, over: over });
   };
-  const paired = {};
   // Declared stairways: an "up" finds the first "down" one storey higher.
   plan.forEach((p, i) => {
     if (p.door2 !== "up" || !may(i)) return;
     const j = plan.findIndex((q, k) => !paired[k] && may(k) &&
-      q.floor === p.floor + 1 && q.door2 === "down");
-    if (j < 0 || !free(p) || !free(plan[j])) return;
+      q.floor === p.floor + 1 && q.door2 === "down" && join(i, k));
+    if (j < 0) return;
     paired[i] = paired[j] = true;
     link(i, j, door(free(p), "stairup"), door(free(plan[j]), "stairdown"));
   });
-  // Two spare cardinal doors on one floor join into a passage.
+  // Two spare cardinal doors on one floor join into a passage, unless the
+  // floor stands in a building, where no wall leads to another far off.
+  const spare = (i) => !paired[i] && may(i) && !plan[i].sides && MU_OPP[plan[i].door2] && !taken(plan[i], plan[i].door2);
   plan.forEach((p, i) => {
-    if (paired[i] || !may(i) || !p.door2 || p.door2 === "up" || p.door2 === "down") return;
-    if (taken(p, p.door2)) return;
-    const j = plan.findIndex((q, k) => k > i && !paired[k] && may(k) &&
-      q.floor === p.floor && q.door2 && q.door2 !== "up" && q.door2 !== "down" &&
-      !taken(q, q.door2));
+    if (!spare(i)) return;
+    const j = plan.findIndex((q, k) => k > i && spare(k) && q.floor === p.floor);
     if (j < 0) return;
     paired[i] = paired[j] = true;
     link(i, j, door(p.door2, "pass"), door(plan[j].door2, "pass"));
   });
-  // A floor pair no stair joins gets one grown for it: the lower floor's
-  // last room up to the south wall of the upper's first.
+  // A floor pair no stair joins gets one grown for it: in a building, between
+  // the first two rooms that stand one above the other; else from the lower
+  // floor's last room up to the south wall of the upper's first.
   for (let fi = 0; fi + 1 < floors.length; fi++) {
     if (pairs.some((pr) => plan[pr.a].floor === fi && plan[pr.b].floor === fi + 1 &&
                            plan[pr.a].doors.some((d) => d.kind === "stairup" && d.pi != null)))
       continue;
-    const a = [...floors[fi]].reverse().find(may);
-    const b = floors[fi + 1].find(may);
-    if (a == null || b == null || !free(plan[a]) || !free(plan[b])) continue;
-    const bw = taken(plan[b], "s") ? free(plan[b]) : "s";
+    const low = floors[fi].filter(may), high = floors[fi + 1].filter(may);
+    let a, b;
+    if (rings[fi]) a = low.find((i) => (b = high.find((j) => join(i, j))) != null);
+    else { a = low.reverse().find((i) => free(plan[i])); b = high.find((j) => free(plan[j])); }
+    if (a == null || b == null) continue;
+    const bw = plan[b].sides || taken(plan[b], "s") ? free(plan[b]) : "s";
+    paired[a] = paired[b] = true;
     link(a, b, door(free(plan[a]), "stairup"), door(bw, "stairdown"));
   }
+  // The great hall, open to the roof unless there is another above it.
+  rings.forEach((ring, fi) => {
+    if (!ring || ring.hall < 0) return;
+    const hall = { hall: ring.hall, from: fi, at: {},
+                   to: rings.some((R, k) => R && k > fi && R.hall >= 0) ? fi : floors.length - 1 };
+    const opens = (i) => {
+      const p = plan[i], was = hall.at, side = p.sides[0];
+      hall.at = Object.assign({}, was, { [side]: (was[side] || []).concat(i) });
+      if (!fits(hall)) { hall.at = was; return false; }
+      p.doors.push(Object.assign(door(p.core, "exit", ring.hall), { hall: true }));
+      plan[ring.hall].doors.push(Object.assign(door(MU_OPP[p.core], "entry", i), { hall: true }));
+      return true;
+    };
+    const near = ring.rooms.filter((i) => may(i) && plan[i].core), host = near.find(opens);
+    near.forEach((i) => { if (i !== host && plan[i].door2 === plan[i].core && opens(i)) paired[i] = true; });
+    middle.push(hall);
+  });
   // Whatever stayed unpaired stands as a closed door on its wall.
   plan.forEach((p, i) => {
     if (paired[i] || !p.door2 || !may(i)) return;
-    const w = p.door2 === "up" || p.door2 === "down" ? free(p) : p.door2;
+    const stair = p.door2 === "up" || p.door2 === "down";
+    const w = stair ? free(p) || ["n", "e", "w", "s"].find((k) => !taken(p, k)) : p.door2;
     if (!w || taken(p, w)) return;
-    const d = door(w, p.door2 === "up" ? "stairup"
-                    : p.door2 === "down" ? "stairdown" : "pass");
+    const d = door(w, p.door2 === "up" ? "stairup" : p.door2 === "down" ? "stairdown" : "pass");
     d.closed = true;
     p.doors.push(d);
   });
-  return { plan: plan, floors: floors.length, pairs: pairs };
+  // Doors are listed in the order the walk reads their wall.
+  const behind = {};
+  SIDES.forEach((k) => { behind[k] = lineUp(middle, k); });
+  plan.forEach((p, i) => p.doors.forEach((d) => {
+    if (p.hall && rings[p.floor]) d.ord = place(d.to);
+    else if (p.core && d.wall === p.core) d.ord = behind[p.sides[0]].findIndex((t) => (d.hall ? t.hall === d.to : t.pi === d.pi));
+  }));
+  plan.forEach((p) => p.doors.sort((d, e) => (d.wall === e.wall
+    ? ((d.ord || 0) - (e.ord || 0)) * MU_RUN[d.wall] : d.wall < e.wall ? -1 : 1)));
+  // The way out of each room: the front door, or whichever door has the fewest
+  // more between it and there — upstairs, between it and the stairs.
+  floors.forEach((idxs, fi) => {
+    let from = idxs.filter((i) => plan[i].doors.some((d) =>
+      (fi ? d.kind === "stairdown" && !d.closed : d.kind === "front")));
+    if (!from.length) from = [idxs[0]];
+    const n = {};
+    from.forEach((i) => { n[i] = 0; });
+    for (let k = 0; k < from.length; k++) {
+      plan[from[k]].doors.forEach((d) => {
+        if (d.to != null && !(d.to in n)) { n[d.to] = n[from[k]] + 1; from.push(d.to); }
+      });
+    }
+    idxs.forEach((i) => {
+      const on = plan[i].doors.filter((d) => d.to != null && n[d.to] < n[i]);
+      const way = plan[i].doors.find((d) => d.kind === "front") || on.find((d) => d.kind === "entry") || on[0];
+      if (way) way.out = true;
+    });
+  });
+  return { plan: plan, floors: floors.length, pairs: pairs, rings: rings, middle: middle, behind: behind };
 }
 
 /* Size the room around its works: enough wall for the whole run at this
@@ -4075,8 +4383,8 @@ function muRoomGeom(slots, layout, doors, doorsNS) {
   const tallest = slots.reduce((m, s) => Math.max(m, s.h), 0);
   const H = Math.max(MU_WALL_H,
                      Math.ceil(tallest + MU_FLOOR_PAD + MU_CROWN_PAD + 8));
-  const dw = { n: 0, e: 0, s: 0, w: 0 };
-  (doors || []).forEach((d) => { dw[d.wall] = Math.max(dw[d.wall], d.ow); });
+  const dw = { n: 0, e: 0, s: 0, w: 0 }, ends = { n: 2, e: 2, s: 2, w: 2 };
+  (doors || []).forEach((d) => { dw[d.wall] += d.ow; ends[d.wall] += 2; });
   if (layout === "breezeway") {
     // A passthrough hall: across the passage, just the doorway plus a real
     // shoulder of bare wall; along it, enough for the whole run split over
@@ -4089,13 +4397,13 @@ function muRoomGeom(slots, layout, doors, doorsNS) {
       : { W: along, D: lane, H: H, gap: gap };
   }
   if (slots.some((s) => s.pin)) {
-    // A wall's own demand: its pinned run, its door, and bare wall at the
+    // A wall's own demand: its pinned run, its doors, and bare wall at the
     // ends — four margins when a doorway cuts it into two shoulders.
     const need = (k) => {
       const on = slots.filter((s) => (s.pin || "")[0] === k);
       return on.reduce((t, s) => t + s.w, 0) +
              gap * Math.max(0, on.length - 1) +
-             dw[k] + (dw[k] ? 4 : 2) * MU_MARGIN;
+             dw[k] + ends[k] * MU_MARGIN;
     };
     const auto = slots.filter((s) => !s.pin);
     const spread = auto.reduce((t, s) => t + s.w + gap, 0) / (2 + 2 * MU_RATIO);
@@ -4106,8 +4414,7 @@ function muRoomGeom(slots, layout, doors, doorsNS) {
                        Math.max(need("n"), need("s")) + MU_RATIO * spread);
     return { W: Math.round(W), D: Math.round(D), H: H, gap: gap };
   }
-  const margins = ["n", "e", "s", "w"].reduce(
-    (t, k) => t + (dw[k] ? 4 : 2), 0) * MU_MARGIN;
+  const margins = ["n", "e", "s", "w"].reduce((t, k) => t + ends[k], 0) * MU_MARGIN;
   const doorsum = dw.n + dw.e + dw.s + dw.w;
   let D = (run + doorsum + margins) / (2 + 2 * MU_RATIO);
   D = Math.max(520, widest + 2 * MU_MARGIN, D);
@@ -4134,49 +4441,43 @@ function muWallAxis(rot) {
 /* The room's hangable walls, in walk order: left wall, far wall, right wall,
    then the entry wall — passed on the way in, read on the way back out. A
    doored wall — whatever the door: the chain's, the front's, a stairway, an
-   extra door — hangs its two shoulders instead of its whole width. Each
-   segment carries a shoulder id ("s1", "s2" as the walk reads the wall) that
-   a pin may name; an undoored wall's one segment answers to the bare wall. */
+   extra door — hangs its shoulders instead of its whole width: two beside one
+   door, three beside two. Each segment carries a shoulder id ("s1", "s2" as
+   the walk reads the wall) that a pin may name; an undoored wall's one
+   segment answers to the bare wall. */
 function muRoomSegs(g) {
   const segs = [];
-  const dbw = {};
-  (g.doors || []).forEach((d) => { dbw[d.wall] = d; });
   // A breezeway hangs nothing beside its doors — not even the shoulders. The
   // whole run belongs to the two long sides, and if the passage dead-ends
   // (an empty room follows and was culled), the blank far wall stays blank.
+  // Only the front door may stand in a long side, and cuts it as any wall.
   const ent = g.layout === "breezeway" ? (g.entry || "s") : null;
+  const doored = (k) => (g.doors || []).some((d) => d.wall === k);
   muWalls(g).forEach((w) => {
-    if (ent) {
-      const side = (ent === "n" || ent === "s")
-        ? (w.id === "e" || w.id === "w") : (w.id === "n" || w.id === "s");
-      if (side) {
-        segs.push({ wall: w.id, sid: w.id, len: w.len, cap: w.len - 2 * MU_MARGIN,
-                    rot: w.rot, cx: w.cx, cz: w.cz, off: 0 });
-      }
-      return;
-    }
-    const d = dbw[w.id];
+    if (ent && (w.id === ent || w.id === MU_OPP[ent])) return;
+    const on = (g.doors || []).filter((d) => d.wall === w.id);
     // a doored wall has thickness: its face sits at the reveal's edge, so
     // everything mounted on it hangs that much further into the room
-    const off = d ? MU_REVEAL / 2 : 0;
-    if (!d) {
-      segs.push({ wall: w.id, sid: w.id, len: w.len, cap: w.len - 2 * MU_MARGIN,
-                  rot: w.rot, cx: w.cx, cz: w.cz, off: off });
-      return;
-    }
-    const ow = d.ow;
+    const off = on.length ? MU_REVEAL / 2 : 0;
     const [ax, az] = muWallAxis(w.rot);
-    // The entry doorway sits wherever the room's dodge left it (every other
-    // door is the room's own centre): shoulders differ.
-    const dt = d.kind === "entry" ? (g.entryOff || 0) * (ax + az) : 0;
-    [[-w.len / 2, dt - ow / 2], [dt + ow / 2, w.len / 2]].forEach(([t0, t1], si) => {
-      const sl = t1 - t0, o = (t0 + t1) / 2;
-      if (sl <= 0) return;
-      segs.push({
-        wall: w.id, sid: w.id + (si + 1), len: sl, cap: sl - 2 * MU_MARGIN,
-        rot: w.rot, cx: w.cx + ax * o, cz: w.cz + az * o, off: off,
-      });
+    // In a building every wall is measured face to face (muRaise), so a
+    // doored wall round the corner takes its thickness off this one's end.
+    const back = (k) => (g.built && doored(k) ? MU_REVEAL / 2 : 0);
+    const to = w.len / 2 - back(MU_CW[w.id]);
+    let from = -w.len / 2 + back(MU_OPP[MU_CW[w.id]]);
+    const put = (t0, t1, sid) => {
+      const o = (t0 + t1) / 2, sl = t1 - t0;
+      if (sl > 0) segs.push({ wall: w.id, sid: sid, len: sl, cap: sl - 2 * MU_MARGIN, rot: w.rot,
+                              cx: w.cx + ax * o, cz: w.cz + az * o, off: off });
+    };
+    if (!on.length) { put(from, to, w.id); return; }
+    // a door stands where the plan put it; until then, evenly along the wall
+    on.forEach((d, k) => {
+      const at = d.at != null ? d.at : ((k + 1) / (on.length + 1) - 0.5) * w.len;
+      put(from, at - d.ow / 2, w.id + (k + 1));
+      from = at + d.ow / 2;
     });
+    put(from, to, w.id + (on.length + 1));
   });
   return segs;
 }
@@ -4239,19 +4540,32 @@ function muDistribute(slots, segs, gap) {
   segs.forEach((seg) => seg.slots.sort((a, b) => a.idx - b.idx));
 }
 
+/* The air between the pieces on one stretch of wall. A room sized round its
+   works hangs them snug. In a building a wall is often longer than its works
+   ask for, and what's to spare goes evenly between them and at the ends, up to
+   a good step apart. */
+const MU_AIR = 105;
+function muGap(g, seg) {
+  const n = seg.slots.length;
+  if (!g.built || n < 2) return g.gap;
+  const free = seg.len - seg.slots.reduce((t, s) => t + s.w, 0), even = free / (n + 1);
+  return Math.max(g.gap, Math.min(MU_AIR, even > MU_MARGIN ? even : (free - 2 * MU_MARGIN) / (n - 1)));
+}
+
 /* Hang one room: segments in walk order, each group of slots centred on its
    wall, every canvas centred on the hang line, a shade off the wall face. */
 function muHangRoom(g, ri) {
   const segs = muRoomSegs(g);
-  muDistribute(g.slots, segs, g.gap);
+  if (g.built) segs.forEach((seg) => { seg.slots = g.seats[seg.sid] || []; });
+  else muDistribute(g.slots, segs, g.gap);
 
   segs.forEach((seg) => {
     if (!seg.slots.length) return;
     // a shade off the wall face — and a doored wall's face sits at the
     // reveal's edge, seg.off further into the room
-    const off = seg.off + 2.4;
+    const off = seg.off + 2.4, gap = muGap(g, seg);
     const groupW = seg.slots.reduce((t, s) => t + s.w, 0) +
-                   g.gap * (seg.slots.length - 1);
+                   gap * (seg.slots.length - 1);
     let t = (seg.len - groupW) / 2;      // from the segment's walk-order start
     const rad = seg.rot * Math.PI / 180;
     const ax = Math.cos(rad), az = -Math.sin(rad);   // local +x in world
@@ -4281,7 +4595,7 @@ function muHangRoom(g, ri) {
         });
         top -= hs[k] + MU_STACK_GAP;
       });
-      t += slot.w + g.gap;
+      t += slot.w + gap;
     });
   });
 }
@@ -4295,7 +4609,7 @@ function muArtPlace(item, x, cy, z, seg, ri, lb) {
   const pl = MU.place;
   const w = item.work;
   const wx = pl.cx + x, wz = pl.cz + z;
-  MU.arts.push({ work: w, est: item.est, ri: ri, x: wx, z: wz, w: fw, h: fh,
+  MU.arts.push({ work: w, est: item.est, ri: ri, x: wx, y: cy, z: wz, w: fw, h: fh,
                  nx: Math.sin(rad), nz: Math.cos(rad) });
   const when = w.date || w.year;
   MU.plan.arts.push({
@@ -4315,22 +4629,19 @@ function muArtPlace(item, x, cy, z, seg, ri, lb) {
 }
 
 /* A room as the renderer takes it: its box in world centimetres, its
-   storey, paint and layout, and each door on its own wall — offset along
-   the wall (walk order) when the room slid to dodge an earlier one. */
+   storey, paint and layout, and each door on its own wall — how far along it
+   from the middle, in the wall's walk order, and which room it opens on.
+   `sky` is what a real building allows its ceiling: how high a vault may rise
+   under the floor above (null under the roof), and which walls are outside
+   walls, that daylight can come through. */
 function muRoomPlan(g, i) {
-  const walls = {};
-  muWalls(g).forEach((w) => { walls[w.id] = w; });
   return {
     i: i, cx: g.cx, cz: g.cz, W: g.W, D: g.D, H: g.H, floor: g.floor || 0,
-    color: g.color, layout: g.layout, name: g.name,
-    doors: (g.doors || []).map((d) => {
-      const [ax, az] = muWallAxis(walls[d.wall].rot);
-      return {
-        wall: d.wall, ow: d.ow, oh: d.oh, kind: d.kind, closed: !!d.closed,
-        at: d.kind === "entry" ? (g.entryOff || 0) * (ax + az) : 0,
-        pi: d.pi, end: d.end,
-      };
-    }),
+    color: g.color, layout: g.layout, name: g.name, sky: g.sky || null,
+    doors: (g.doors || []).map((d) => ({
+      wall: d.wall, ow: d.ow, oh: d.oh, kind: d.kind, closed: !!d.closed,
+      at: d.at || 0, to: d.to, out: !!d.out, pi: d.pi, end: d.end,
+    })),
   };
 }
 
@@ -4344,124 +4655,100 @@ function muPortals(g, i) {
       const rad = w.rot * Math.PI / 180;
       const nx = Math.sin(rad), nz = Math.cos(rad);
       MU.portalPts[d.pi] = MU.portalPts[d.pi] || {};
-      const [ax, az] = muWallAxis(w.rot);
+      const [ax, az] = muWallAxis(w.rot), at = d.at || 0;
+      const dx = g.cx + w.cx + ax * at, dz = g.cz + w.cz + az * at;
       MU.portalPts[d.pi][d.end] = {
         floor: g.floor || 0, ri: i, kind: d.kind,
-        ax: ax, az: az, nx: nx, nz: nz,
-        dx: g.cx + w.cx, dz: g.cz + w.cz,
-        x: g.cx + w.cx + nx * 130, z: g.cz + w.cz + nz * 130,
+        ax: ax, az: az, nx: nx, nz: nz, dx: dx, dz: dz,
+        x: dx + nx * 130, z: dz + nz * 130,
         yaw: Math.atan2(nx, -nz),
       };
     });
   });
 }
 
-function muBuild(museum) {
-  MU.rooms = [];
-  MU.arts = [];
-  MU.targets = [];
-  MU.portalPts = [];
-  MU.floor = 0;
-  MU.plan = { rooms: [], arts: [], targets: [], stair: MU_STAIR };
-  const rooms = museum.rooms.filter((r) => r.works.length);
-  // Each room's works, in hang order — the walk a room hands the viewer when a
-  // painting is opened: the room browses like a collection.
-  MU.roomWorks = rooms.map((r) => r.works);
-  // The whole building read once: storeys, chains, and every door — the
-  // compass absolute, every room's north facing the same way.
-  const FP = muFloorPlan(rooms);
-  MU.floors = FP.floors;
-  const geoms = [];
-  rooms.forEach((room, i) => {
-    const p = FP.plan[i];
-    const breeze = room.layout === "breezeway";
-    const doorsNS = (p.entry || "s") === "n" || (p.entry || "s") === "s";
-    // A breezeway's works may only sit on its long sides: a wall pin left
-    // over from another layout (or another entry direction) lapses to auto
-    // rather than aiming a painting at a wall that hangs nothing.
-    let walls = room.walls;
-    if (breeze && walls) {
-      const ok = doorsNS ? { e: 1, w: 1 } : { n: 1, s: 1 };
-      walls = {};
-      Object.keys(room.walls).forEach((k) => {
-        if (ok[(room.walls[k] || "")[0]]) walls[k] = (room.walls[k] || "")[0];
-      });
+/* One room settled by itself: its works gathered into slots, the size that
+   holds them, and the stretch of wall each slot hangs on (`seats`). Which wall
+   a work is on, and which side of a door, is decided here and nowhere else;
+   the walk and the arrange screen both come here for it. Standing the rooms
+   together in a building only changes how much air there is round them. */
+function muSettle(room, p) {
+  const breeze = room.layout === "breezeway";
+  const doorsNS = (p.entry || "s") === "n" || (p.entry || "s") === "s";
+  // A breezeway's works may only sit on its long sides: a wall pin left
+  // over from another layout (or another entry direction) lapses to auto
+  // rather than aiming a painting at a wall that hangs nothing.
+  let walls = room.walls;
+  if (breeze && walls) {
+    const ok = doorsNS ? { e: 1, w: 1 } : { n: 1, s: 1 };
+    walls = {};
+    Object.keys(room.walls).forEach((k) => {
+      if (ok[(room.walls[k] || "")[0]]) walls[k] = (room.walls[k] || "")[0];
+    });
+  }
+  const slots = muSlots(room.works, room.layout, walls);
+  // Doors were settled by the plan: the geometry weighs each wall knowing
+  // every opening it carries.
+  const g = Object.assign(muRoomGeom(slots, room.layout, p.doors, doorsNS), {
+    slots: slots, layout: room.layout, name: room.name || "", color: room.color || "",
+    exit: p.exit, entry: p.entry, front: p.front, floor: p.floor, doors: p.doors,
+    sides: p.sides, core: p.core, hall: p.hall });
+  // Corners are sacred: if any wall's group would poke past one — the
+  // proportional shares can fragment awkwardly — the room grows until
+  // every wall holds its whole group inside its own margins. A breezeway
+  // grows only lengthways; the lane across stays a lane. A pinned room
+  // grows only the axis that's short: a crowded side wall deepens the
+  // room without dragging the near-empty cross walls wider with it.
+  const pinned = slots.some((s) => s.pin);
+  let segs;
+  for (let t = 0; ; t++) {
+    segs = muRoomSegs(g);
+    muDistribute(g.slots, segs, g.gap);
+    if (t === 8) break;
+    const over = (ok) => segs.reduce((m, s) =>
+      (ok(s) ? Math.max(m, s.used - s.cap) : m), 0);
+    if (!breeze && pinned) {
+      const oW = over((s) => s.wall === "n" || s.wall === "s");
+      const oD = over((s) => s.wall === "e" || s.wall === "w");
+      if (oW <= 0 && oD <= 0) break;
+      if (oW > 0) g.W += Math.ceil(oW);
+      if (oD > 0) g.D += Math.ceil(oD);
+      continue;
     }
-    const slots = muSlots(room.works, room.layout, walls);
-    // Doors were settled by the plan: the geometry weighs each wall knowing
-    // every opening it carries.
-    const g = muRoomGeom(slots, room.layout, p.doors, doorsNS);
-    g.slots = slots;
-    g.layout = room.layout;
-    g.name = room.name || "";
-    g.color = room.color || "";
-    g.exit = p.exit;
-    g.entry = p.entry;
-    g.front = p.front;
-    g.floor = p.floor;
-    g.doors = p.doors;
-    // Corners are sacred: if any wall's group would poke past one — the
-    // proportional shares can fragment awkwardly — the room grows until
-    // every wall holds its whole group inside its own margins. A breezeway
-    // grows only lengthways; the lane across stays a lane. A pinned room
-    // grows only the axis that's short: a crowded side wall deepens the
-    // room without dragging the near-empty cross walls wider with it.
-    const pinned = slots.some((s) => s.pin);
-    for (let t = 0; t < 8; t++) {
-      const segs = muRoomSegs(g);
-      muDistribute(g.slots, segs, g.gap);
-      const over = (ok) => segs.reduce((m, s) =>
-        (ok(s) ? Math.max(m, s.used - s.cap) : m), 0);
-      if (!breeze && pinned) {
-        const oW = over((s) => s.wall === "n" || s.wall === "s");
-        const oD = over((s) => s.wall === "e" || s.wall === "w");
-        if (oW <= 0 && oD <= 0) break;
-        if (oW > 0) g.W += Math.ceil(oW);
-        if (oD > 0) g.D += Math.ceil(oD);
-        continue;
-      }
-      const o = over(() => true);
-      if (o <= 0) break;
-      if (breeze && !doorsNS) {
-        g.W += Math.ceil(o);
-      } else {
-        g.D += Math.ceil(o);
-        if (!breeze) g.W = Math.max(g.W, Math.round(MU_RATIO * g.D));
-      }
+    const o = over(() => true);
+    if (o <= 0) break;
+    if (breeze && !doorsNS) {
+      g.W += Math.ceil(o);
+    } else {
+      g.D += Math.ceil(o);
+      if (!breeze) g.W = Math.max(g.W, Math.round(MU_RATIO * g.D));
     }
-    geoms.push(g);
-  });
-  // Chain the rooms through their doorways: each room sits beyond whichever
-  // wall of the previous one holds the door, centred on it — unless sitting
-  // centred would run it into a room already placed (a deep room can spill
-  // back across an earlier boundary). Then it slides along the shared wall
-  // until it clears, and carries the doorway off-centre in its entry wall
-  // (g.entryOff, door minus room centre) for everything built against it.
-  // Placement runs first for the whole chain: a doored wall is dressed on
-  // both faces, so building room i needs room i+1's slide already known.
-  // Each storey lays its own plan from its own origin: floors never see each
-  // other's footprints (they overlap in plan the way real storeys do), and
-  // only one storey is ever shown at a time.
-  const DIRW = { n: [0, -1], s: [0, 1], e: [1, 0], w: [-1, 0] };
+  }
+  g.seats = {};
+  segs.forEach((seg) => { g.seats[seg.sid] = seg.slots; });
+  return g;
+}
+
+/* A storey that is only a line of rooms: each room sits beyond whichever
+   wall of the previous one holds the door, centred on it — unless sitting
+   centred would run it into a room already placed (a deep room can spill
+   back across an earlier boundary). Then it slides along the shared wall
+   until it clears, and carries the doorway off-centre in its entry wall.
+   Each such storey lays its own plan from its own origin: floors never see
+   each other's footprints, and only one storey is ever shown at a time. */
+const MU_DIR = { n: [0, -1], s: [0, 1], e: [1, 0], w: [-1, 0] };
+function muChain(line) {
   let cx = 0, cz = 0;
-  geoms.forEach((g, i) => {
-    g.entryOff = 0;
-    const fresh = i === 0 || geoms[i - 1].floor !== g.floor;
-    if (fresh) { cx = 0; cz = 0; }
-    if (!fresh) {
-      const p = geoms[i - 1];
-      const u = DIRW[p.exit];
-      const ePrev = (u[0] ? p.W : p.D) / 2;
-      const eThis = (u[0] ? g.W : g.D) / 2;
-      g.door = { x: cx + u[0] * ePrev, z: cz + u[1] * ePrev, u: u };
-      cx = g.door.x + u[0] * eThis;
-      cz = g.door.z + u[1] * eThis;
+  line.forEach((g, i) => {
+    if (i) {
+      const p = line[i - 1], u = MU_DIR[p.exit];
+      cx += u[0] * (p.W + g.W) / 2;
+      cz += u[1] * (p.D + g.D) / 2;
       const latX = !u[0];                // travelling n/s, the slide is east-west
       // 150 cm from the door's centre to the corner: the trim and a margin
       // (a fixed figure, so dressing the doorway never re-plans a museum)
       const lim = (latX ? g.W : g.D) / 2 - 150;
-      const hits = (s) => geoms.slice(0, i).some((o) =>
-        o.floor === g.floor &&
+      const hits = (s) => line.slice(0, i).some((o) =>
         Math.abs((latX ? cx + s : cx) - o.cx) < g.W / 2 + o.W / 2 - 1 &&
         Math.abs((latX ? cz : cz + s) - o.cz) < g.D / 2 + o.D / 2 - 1);
       let s = 0;
@@ -4471,41 +4758,317 @@ function muBuild(museum) {
           if (!hits(-step)) { s = -step; break; }
         }
       }
-      if (s) {
-        if (latX) cx += s; else cz += s;
-        g.entryOff = -s;
-      }
+      if (latX) cx += s; else cz += s;
+      g.doors.find((d) => d.kind === "entry").at = -s * MU_RUN[g.entry];
     }
     g.cx = cx; g.cz = cz;
   });
+}
+
+/* Places along one axis of a building — walls, doors, the stairs — known only
+   by what must lie between them: gap(a, b, c) says b is at least c beyond a.
+   Every such rule holds for the least and for the greatest place a thing can
+   have, and any place between the two leaves room for all the rest; so things
+   can be put one after another, each as near as may be to where it is wanted. */
+function muLine() {
+  const lo = {}, hi = {}, gaps = [];
+  const know = (v) => { if (!(v in lo)) { lo[v] = 0; hi[v] = 1e6; } return v; };
+  const settle = () => {
+    for (let n = 0, more = true; more && n < 2000; n++) {
+      more = false;
+      for (const [a, b, c] of gaps) {
+        if (lo[a] + c > lo[b] + 1e-6) { lo[b] = lo[a] + c; more = true; }
+        if (hi[b] - c < hi[a] - 1e-6) { hi[a] = hi[b] - c; more = true; }
+      }
+    }
+  };
+  const L = {
+    gap: (a, b, c) => { gaps.push([know(a), know(b), c]); },
+    same: (a, b, c) => { L.gap(a, b, c); L.gap(b, a, -c); },
+    least: (v) => { settle(); return lo[know(v)]; },
+    most: (v) => { settle(); return hi[know(v)]; },
+    put: (v, x) => { settle(); know(v); lo[v] = hi[v] = Math.max(lo[v], Math.min(hi[v], x)); return lo[v]; },
+  };
+  return L;
+}
+
+/* The storeys whose rooms stand in a ring, raised one on another as a real
+   building: the same four outside walls on every floor. Rooms fill the four
+   sides from corner to corner with 40 cm walls between them, and the walls
+   toward the middle stand in one line, over each other on all the floors.
+   The middle holds the stairs, whose two doors come one above the other, and
+   the great hall, which rises through to the roof with nothing over it.
+
+   Every room keeps the works its walls were given; only its proportions give
+   way. The least a wall may be follows from what hangs on it and the doors in
+   it, a door is in one place for both its rooms, and the building is as small
+   as all of that together allows (muLine, once for each axis). A side with
+   room to spare shares it out among its rooms. Along a side the doors line up,
+   so the rooms open in a vista, unless that would cost much space. */
+function muRaise(geoms, FP) {
+  const rings = FP.rings.map((r, f) => r && Object.assign({ floor: f, on: {} }, r)).filter(Boolean);
+  if (!rings.length) return null;
+  const T = MU_REVEAL, top = FP.floors - 1;
+  rings.forEach((R) => ["n", "e", "s", "w"].forEach((k) => { R.on[k] = muSide(R, k); }));
+
+  /* ---- how high: a storey clears the tallest room under another floor ---- */
+  const open = (g) => g.hall && !rings.some((R) => R.floor > g.floor && R.hall >= 0);
+  const built = rings.flatMap((R) => R.rooms.concat(R.hall >= 0 ? [R.hall] : []));
+  const covered = (g) => g.floor < top && !open(g);
+  const FF = Math.max(MU_STOREY, ...built.map((i) =>
+    (covered(geoms[i]) ? Math.ceil(geoms[i].H + MU_RISE + MU_SLAB) : 0)));
+  const stair = muStairTo(FF);
+  const HW = 2 * stair.FW + stair.G, HD = stair.F0 + (stair.N - 1) * stair.T + stair.LD + 2;
+  built.forEach((i) => {
+    const g = geoms[i];
+    if (open(g)) g.H = Math.max(g.H, FF * (top - g.floor) + 230);
+    g.sky = { rise: covered(g) ? FF - MU_SLAB - g.H : null, out: g.hall ? [] : g.sides };
+  });
+
+  /* ---- what each wall asks for, from its west or north end ---- */
+  const doorsOn = (g, k) => {
+    const on = g.doors.filter((d) => d.wall === k);
+    return MU_RUN[k] > 0 ? on : on.reverse();
+  };
+  const needs = (g, k) => {
+    const n = doorsOn(g, k).length;
+    const out = (n ? Array.from({ length: n + 1 }, (_, j) => k + (j + 1)) : [k]).map((sid) => {
+      const on = g.seats[sid] || [];
+      return on.length ? on.reduce((t, s) => t + s.w + g.gap, 2 * MU_MARGIN - g.gap) : n ? MU_MARGIN : 0;
+    });
+    return MU_RUN[k] > 0 ? out : out.reverse();
+  };
+  // a door's own name; the two rooms it joins call it the same
+  const called = (i, d, lined) => {
+    if (d.hall) return "h" + (geoms[i].hall ? d.to : i);
+    // the front door stands straight across from the way into the great hall,
+    // so that is what you see on coming in
+    if (d.kind === "front" && lined.front && geoms[i].doors.some((e) => e.hall && e.wall === MU_OPP[d.wall])) return "h" + i;
+    if (d.pi != null && FP.pairs[d.pi].over) return "p" + d.pi;
+    if (d.kind !== "entry" && d.kind !== "exit") return "x" + i + d.wall + d.kind;
+    const from = d.kind === "exit" ? i : d.to, side = geoms[from].floor + geoms[from].sides[1];
+    return lined[side] ? "t" + side : "d" + from;
+  };
+  const AXIS = { x: { lo: "w", hi: "e", along: ["n", "s"] }, z: { lo: "n", hi: "s", along: ["w", "e"] } };
+  const A = (i) => "a" + i, B = (i) => "b" + i;
+  const placed = {};                     // what the first axis settled, for the second
+
+  // where a thing in the middle begins and ends along an axis
+  const span = (t, axis) => {
+    if (t.hall != null) return [[A(t.hall), 0], [B(t.hall), 0]];
+    const { lo, along } = AXIS[axis], side = Object.keys(t.at)[0], v = "p" + t.pi;
+    return along.includes(side) ? [[v, -HW / 2], [v, HW / 2]]
+      : side === lo ? [["lo", T], ["lo", T + HD]] : [["hi", -T - HD], ["hi", -T]];
+  };
+
+  const lay = (axis, lined) => {
+    const L = muLine(), { lo, hi, along } = AXIS[axis];
+    L.put("o", 0);
+    rings.forEach((R) => {
+      along.forEach((k) => {
+        const on = R.on[k];
+        L.same("o", A(on[0]), 0);
+        on.forEach((i, j) => { if (j) L.same(B(on[j - 1]), A(i), T); });
+        L.same(B(on[on.length - 1]), "far", 0);
+      });
+      R.rooms.concat(R.hall >= 0 ? [R.hall] : []).forEach((i) => {
+        const g = geoms[i], lane = g.layout === "breezeway";
+        const wide = lane && !along.includes(g.sides[0]) ? (axis === "x" ? g.W : g.D) : 0;
+        L.gap(A(i), B(i), wide || MU_LEAST);
+        // the sides across this axis: outside wall to outside, inner walls in one line
+        if (g.core && g.sides[0] === lo) {
+          L.same("o", A(i), 0);
+          if (wide) L.gap(B(i), "lo", 0); else L.same(B(i), "lo", 0);
+        }
+        if (g.core && g.sides[0] === hi) {
+          L.same(B(i), "far", 0);
+          if (wide) L.gap("hi", A(i), 0); else L.same("hi", A(i), 0);
+        }
+        along.forEach((k) => {
+          const need = needs(g, k);
+          let from = A(i), pad = 0;
+          doorsOn(g, k).forEach((d, j) => {
+            const v = called(i, d, lined);
+            L.gap(from, v, pad + need[j] + d.ow / 2);
+            from = v;
+            pad = d.ow / 2;
+          });
+          L.gap(from, B(i), pad + need[need.length - 1]);
+        });
+      });
+    });
+    L.gap("o", "lo", 0); L.gap("lo", "hi", T); L.gap("hi", "far", 0);
+    // two corner rooms with none between them would shut the middle out if both
+    // reached into it, so one of them keeps to the line of the side they share
+    if (axis === "z") rings.forEach((R) => {
+      const keep = R.on.w.length > 2 ? "w" : "e";
+      [lo, hi].forEach((k) => {
+        const i = R.on[k].length < 3 && R.on[k].find((j) => geoms[j].sides.includes(keep));
+        if (i !== false) k === lo ? L.gap(B(i), "lo", 0) : L.gap("hi", A(i), 0);
+      });
+    });
+
+    /* ---- the middle ---- */
+    // from one place to another, each a thing's name and how far beyond it
+    const apart = (p, q, c) => L.gap(p[0], q[0], c + p[1] - q[1]);
+    const spans = FP.middle.map((t) => span(t, axis));
+    // a corner room that reaches past its side's line stands in the way of
+    // what is level with it; which those are, the first axis has told
+    const corners = placed.z ? rings.flatMap((R) => R.rooms).filter((i) => !geoms[i].core) : [];
+    FP.middle.forEach((t, n) => {
+      const [a, b] = spans[n];
+      apart(["lo", 0], a, T);
+      apart(b, ["hi", 0], T);
+      if (t.at[lo] && t.hall != null) L.same("lo", a[0], T);
+      if (t.at[hi] && t.hall != null) L.same(b[0], "hi", T);
+      corners.forEach((i) => {
+        if (placed.z[i][0] > placed.mid[n][1] + T - 0.01 || placed.z[i][1] < placed.mid[n][0] - T + 0.01) return;
+        if (geoms[i].sides.includes(lo)) apart([B(i), 0], a, T); else apart(b, [A(i), 0], T);
+      });
+      FP.middle.forEach((u, m) => {
+        if (u === t || t.from > u.to || u.from > t.to) return;
+        const both = Object.keys(t.at).filter((k) => u.at[k]);
+        // side by side behind the same rooms, or else one keeps clear of how far the other reaches
+        if (both.some((k) => along.includes(k) && FP.behind[k].indexOf(t) < FP.behind[k].indexOf(u))) apart(b, spans[m][0], T);
+        if (both.length || t.pi == null) return;
+        if (u.pi != null && !u.at[lo] && !u.at[hi] && axis === "x") return;
+        if (t.at[lo]) apart(b, spans[m][0], T);
+        else if (t.at[hi]) apart(spans[m][1], a, T);
+      });
+    });
+    // rooms of one floor that lie level with each other stand clear, those of
+    // the west side first and those of the east side last
+    const col = (i) => (geoms[i].sides.includes(lo) ? 0 : geoms[i].sides.includes(hi) ? 2 : 1);
+    if (placed.z) rings.forEach((R) => R.rooms.forEach((i) => R.rooms.forEach((j) => {
+      if (col(i) < col(j) && placed.z[i][0] < placed.z[j][1] + T - 0.01 && placed.z[j][0] < placed.z[i][1] + T - 0.01) L.gap(B(i), A(j), T);
+    })));
+    return L;
+  };
+
+  /* ---- each axis in turn: north to south, then west to east ---- */
+  const size = {};
+  ["z", "x"].forEach((axis) => {
+    const { lo, hi, along } = AXIS[axis];
+    // doors in one line along a side, where that is cheap
+    const lined = {};
+    const cost = (t) => { const L = lay(axis, t), far = L.least("far"); L.put("far", far); return far + L.least("lo") + far - L.most("hi"); };
+    let was = cost(lined);
+    rings.forEach((R) => [lo, hi].forEach((k) => {
+      if (R.on[k].length < 3) return;
+      const t = Object.assign({}, lined, { [R.floor + k]: true }), now = cost(t);
+      if (now <= was + 60) { lined[R.floor + k] = true; was = now; }
+    }));
+    const facing = Object.assign({}, lined, { front: true }), then = cost(facing);
+    if (then <= was + 60) lined.front = true;
+    const L = lay(axis, lined);
+    const far = size[axis] = L.put("far", Math.ceil(L.least("far")));
+    L.put("lo", L.least("lo"));
+    L.put("hi", L.most("hi"));
+    // a breezeway is no wider than its doors make it
+    rings.forEach((R) => R.rooms.forEach((i) => {
+      const g = geoms[i];
+      if (g.layout !== "breezeway") return;
+      if (g.sides[0] === lo) L.put(B(i), L.least(B(i)));
+      if (g.sides[0] === hi) L.put(A(i), L.most(A(i)));
+    }));
+    rings.forEach((R) => {
+      along.forEach((k) => {
+        // what the side has to spare goes to its rooms by their size
+        const on = R.on[k];
+        const own = on.map((i) => Math.max(MU_LEAST, ...along.map((w) =>
+          needs(geoms[i], w).concat(doorsOn(geoms[i], w).map((d) => d.ow)).reduce((t, v) => t + v, 0))));
+        on.forEach((i, j) => {
+          const a = L.put(A(i), L.least(A(i)));
+          const left = own.slice(j).reduce((t, v) => t + v, 0);
+          L.put(B(i), a + own[j] * Math.max(1, (far - a - T * (on.length - 1 - j)) / left));
+        });
+      });
+      // then the doors, each where its walls would have it: what they have to
+      // spare in even parts beside and between their doors
+      const want = {};
+      R.rooms.concat(R.hall >= 0 ? [R.hall] : []).forEach((i) => along.forEach((k) => {
+        const g = geoms[i], on = doorsOn(g, k), need = needs(g, k);
+        if (!on.length || g.hall) return;
+        const a = L.least(A(i)), b = L.most(B(i));
+        const spare = (b - a - need.reduce((t, v) => t + v, 0) - on.reduce((t, d) => t + d.ow, 0)) / (on.length + 1);
+        let at = a;
+        on.forEach((d, j) => {
+          at += need[j] + spare + d.ow / 2;
+          const v = called(i, d, lined);
+          (want[v] = want[v] || []).push(at);
+          at += d.ow / 2;
+        });
+      }));
+      Object.keys(want).sort((p, q) => want[q].length - want[p].length || (p < q ? -1 : 1)).forEach((v) =>
+        L.put(v, want[v].reduce((t, x) => t + x, 0) / want[v].length));
+      if (R.hall >= 0) { L.put(A(R.hall), L.least(A(R.hall))); L.put(B(R.hall), L.most(B(R.hall))); }
+    });
+    placed[axis] = {};
+    built.forEach((i) => {
+      placed[axis][i] = [L.least(A(i)), L.least(B(i))];
+      geoms[i].doors.forEach((d) => { if (along.includes(d.wall)) d.place = L.least(called(i, d, lined)); });
+    });
+    if (axis === "z") {
+      placed.core = [L.least("lo"), L.least("hi")];
+      placed.mid = FP.middle.map((t) => span(t, axis).map(([v, c]) => L.least(v) + c));
+    } else placed.wings = [L.least("lo"), L.least("hi")];
+  });
+
+  /* ---- the rooms, wall faces to boxes: half a doored wall is each room's ---- */
+  built.forEach((i) => {
+    const g = geoms[i], half = (k) => (g.doors.some((d) => d.wall === k) ? T / 2 : 0);
+    const x0 = placed.x[i][0] - half("w"), x1 = placed.x[i][1] + half("e");
+    const z0 = placed.z[i][0] - half("n"), z1 = placed.z[i][1] + half("s");
+    Object.assign(g, { built: true, W: x1 - x0, D: z1 - z0, cx: (x0 + x1) / 2, cz: (z0 + z1) / 2 });
+    g.doors.forEach((d) => { d.at = (d.place - (d.wall === "n" || d.wall === "s" ? g.cx : g.cz)) * MU_RUN[d.wall]; });
+  });
+  return { stair: stair, W: size.x, D: size.z, floors: rings.map((R) => R.floor),
+           core: { x0: placed.wings[0], x1: placed.wings[1], z0: placed.core[0], z1: placed.core[1] } };
+}
+
+function muBuild(museum) {
+  MU.rooms = [];
+  MU.arts = [];
+  MU.targets = [];
+  MU.portalPts = [];
+  MU.floor = 0;
+  const rooms = muKeepLoops(museum.rooms.filter((r) => r.works.length), muFloorPlan(museum.rooms).rings);
+  // Each room's works, in hang order — the walk a room hands the viewer when a
+  // painting is opened: the room browses like a collection.
+  MU.roomWorks = rooms.map((r) => r.works);
+  // The whole building read once: storeys, chains, and every door — the
+  // compass absolute, every room's north facing the same way. Then every room
+  // on its own, and then the rooms together: floors that come round in a ring
+  // stand one on another inside the same walls, any other is a line of rooms.
+  const FP = muFloorPlan(rooms);
+  MU.floors = FP.floors;
+  const geoms = rooms.map((room, i) => muSettle(room, FP.plan[i]));
+  MU.shell = muRaise(geoms, FP);
+  FP.rings.forEach((ring, f) => { if (!ring) muChain(geoms.filter((g) => g.floor === f)); });
+  MU.stair = MU.shell ? MU.shell.stair : MU_STAIR;
+  MU.plan = { rooms: [], arts: [], targets: [], stair: MU.stair };
   geoms.forEach((g, i) => {
     MU.plan.rooms.push(muRoomPlan(g, i));
     MU.place = { cx: g.cx, cz: g.cz };
     muHangRoom(g, i);
     MU.place = null;
     muPortals(g, i);
-    MU.rooms.push({ cx: g.cx, cz: g.cz, hx: g.W / 2, hz: g.D / 2,
-                    doors: [], layout: g.layout, name: g.name,
-                    floor: g.floor || 0 });
-    if (g.door) {
-      const door = g.door;
-      const edge = Math.abs(door.u[1]) > 0.5 ? "z" : "x";
-      const at = edge === "z" ? door.z : door.x;
-      const c = edge === "z" ? door.x : door.z;
-      [MU.rooms[i - 1], MU.rooms[i]].forEach((r, k) => r.doors.push({
-        edge: edge, at: at, c: c, to: i - 1 + (1 - k),
-        side: (edge === "z" ? at > r.cz : at > r.cx) ? 1 : -1,
-      }));
-      // A marker on the floor each side of the opening: the one place a tap
-      // can take you. Every other step across a room is walked.
-      const u = door.u;
-      muTargetEl(i - 1, i, door.x - u[0] * 62, door.z - u[1] * 62, door, u);
-      muTargetEl(i, i - 1, door.x + u[0] * 62, door.z + u[1] * 62, door, [-u[0], -u[1]]);
-    }
+    const walls = {};
+    muWalls(g).forEach((w) => { walls[w.id] = w; });
+    MU.rooms.push({
+      cx: g.cx, cz: g.cz, hx: g.W / 2, hz: g.D / 2, layout: g.layout, name: g.name, floor: g.floor || 0,
+      doors: g.doors.filter((d) => d.to != null).map((d) => {
+        const w = walls[d.wall], [ax, az] = muWallAxis(w.rot), at = d.at || 0, u = MU_DIR[d.wall];
+        const x = g.cx + w.cx + ax * at, z = g.cz + w.cz + az * at, edge = u[0] ? "x" : "z";
+        // A marker on the floor on this side of the opening: the one place a
+        // tap can take you. Every other step across a room is walked.
+        muTargetEl(i, d.to, x - u[0] * 62, z - u[1] * 62, { x: x, z: z }, u);
+        return { edge: edge, at: u[0] ? x : z, c: u[0] ? z : x, to: d.to, side: u[0] + u[1] };
+      }) });
   });
   // Spawn just inside the front door, facing north into the museum.
-  const r0 = MU.rooms[0];
-  MU.cam.x = r0 ? r0.cx : 0;
+  const r0 = MU.rooms[0], door = r0 && geoms[0].doors.find((d) => d.kind === "front");
+  MU.cam.x = r0 ? r0.cx - ((door && door.at) || 0) : 0;
   MU.cam.z = r0 ? r0.cz + r0.hz - Math.min(150, r0.hz / 2) : 0;
   MU.cam.yaw = 0;
   MU.cam.zoom = 1;
@@ -4546,10 +5109,23 @@ function muTravel(to) {
   muWake();
 }
 
+/* How many doors lie between one room and each of the others on its floor. */
+function muDoorsFrom(ri) {
+  const n = { [ri]: 0 }, queue = [ri];
+  for (let k = 0; k < queue.length; k++) {
+    (MU.rooms[queue[k]] || { doors: [] }).doors.forEach((d) => {
+      if (!(d.to in n)) { n[d.to] = n[queue[k]] + 1; queue.push(d.to); }
+    });
+  }
+  return n;
+}
+
 /* The plan of the museum in the corner: every room to scale with its number,
    the doorways cut through, and a gold wedge for where you stand and which way
    you face. Drawn once per walk in world centimetres (the viewBox does the
    scaling); only the wedge moves. North is up, exactly as the rooms chain.
+   A real building is drawn as one: the same outside walls on every floor, the
+   stairs in their place, and upstairs the great hall as the open space it is.
    Click a room to be put down in the middle of it. Desktop only — museumView
    doesn't render the host on touch, where the whole screen is for walking. */
 function muMapBuild() {
@@ -4559,22 +5135,35 @@ function muMapBuild() {
   const f = MU.floor || 0;
   const mine = MU.rooms.filter((r) => r.floor === f);
   if (!mine.length) { host.innerHTML = ""; return; }
-  const PAD = 30;
+  const shell = MU.shell && MU.shell.floors.includes(f) ? MU.shell : null;
+  const PAD = shell ? 90 : 30;
   let x0 = Infinity, z0 = Infinity, x1 = -Infinity, z1 = -Infinity;
-  mine.forEach((r) => {
+  if (shell) { x0 = z0 = 0; x1 = shell.W; z1 = shell.D; }
+  else mine.forEach((r) => {
     x0 = Math.min(x0, r.cx - r.hx); x1 = Math.max(x1, r.cx + r.hx);
     z0 = Math.min(z0, r.cz - r.hz); z1 = Math.max(z1, r.cz + r.hz);
   });
   x0 -= PAD; z0 -= PAD; x1 += PAD; z1 += PAD;
   const bw = x1 - x0, bh = z1 - z0;
-  const s = Math.min(210 / bw, 160 / bh);
+  const s = shell ? Math.min(250 / bw, 190 / bh) : Math.min(210 / bw, 160 / bh);
   const u = (px) => +(px / s).toFixed(1);    // a size meant in screen px, in cm
-  const rects = [], doors = [], nums = [];
+  const box = (cls, x, z, w, d, more) => '<rect class="' + cls + '" x="' + x.toFixed(1) + '" y="' + z.toFixed(1) +
+    '" width="' + w.toFixed(1) + '" height="' + d.toFixed(1) + '"' + (more || "/>");
+  const under = [], rects = [], doors = [], nums = [];
+  if (shell) {
+    under.push(box("mm-shell", -MU_REVEAL, -MU_REVEAL, shell.W + 2 * MU_REVEAL, shell.D + 2 * MU_REVEAL));
+    // from above, the great hall is a space open down to the ground floor
+    MU.rooms.forEach((r) => {
+      if (r.layout !== "hall" || r.floor >= f) return;
+      const a0 = r.cx - r.hx, a1 = r.cx + r.hx, b0 = r.cz - r.hz, b1 = r.cz + r.hz;
+      under.push(box("mm-void", a0, b0, 2 * r.hx, 2 * r.hz, "><title>" + esc(r.name || "The great hall") + ", below</title></rect>") +
+        '<path class="mm-cross" d="M' + a0 + " " + b0 + "L" + a1 + " " + b1 + "M" + a0 + " " + b1 + "L" + a1 + " " + b0 + '"/>');
+    });
+  }
   MU.rooms.forEach((r, i) => {
     if (r.floor !== f) return;
-    rects.push('<rect class="mm-room" data-ri="' + i + '" x="' + (r.cx - r.hx) +
-      '" y="' + (r.cz - r.hz) + '" width="' + 2 * r.hx + '" height="' + 2 * r.hz +
-      '"><title>' + esc(r.name || "Room " + (i + 1)) + "</title></rect>");
+    rects.push(box("mm-room", r.cx - r.hx, r.cz - r.hz, 2 * r.hx, 2 * r.hz,
+      ' data-ri="' + i + '"><title>' + esc(r.name || "Room " + (i + 1)) + "</title></rect>"));
     nums.push('<text class="mm-num" x="' + r.cx + '" y="' + r.cz +
       '" font-size="' + u(10) + '">' + (i + 1) + "</text>");
     // Each doorway once: a strip of room-colour across the shared wall, so the
@@ -4582,29 +5171,46 @@ function muMapBuild() {
     r.doors.forEach((d) => {
       if (d.to < i) return;
       const hw = MU_DOOR_W / 2, hd = Math.max(14, u(2.5));
-      doors.push(d.edge === "z"
-        ? '<rect class="mm-door" x="' + (d.c - hw) + '" y="' + (d.at - hd) +
-          '" width="' + 2 * hw + '" height="' + 2 * hd + '"/>'
-        : '<rect class="mm-door" x="' + (d.at - hd) + '" y="' + (d.c - hw) +
-          '" width="' + 2 * hd + '" height="' + 2 * hw + '"/>');
+      doors.push(d.edge === "z" ? box("mm-door", d.c - hw, d.at - hd, 2 * hw, 2 * hd)
+                                : box("mm-door", d.at - hd, d.c - hw, 2 * hd, 2 * hw));
     });
   });
-  // The stairs on the plan: a wedge at each portal mouth on this storey.
+  // the front door, through the outside wall
+  if (shell) MU.plan.rooms.forEach((p, i) => p.doors.forEach((d) => {
+    if (d.kind !== "front" || p.floor !== f) return;
+    const r = MU.rooms[i], hw = MU_DOOR_W / 2 + 10, z = r.cz + r.hz, x = r.cx - d.at;
+    doors.push(box("mm-front", x - hw, z - 34, 2 * hw, MU_REVEAL + 68, "><title>The front door</title></rect>"));
+  }));
+  // The stairs on the plan: a wedge at each portal mouth on this storey, and
+  // in a building the flights themselves, where they really are.
+  const S = MU.stair, HW = 2 * S.FW + S.G, HD = S.F0 + (S.N - 1) * S.T + S.LD;
   MU.portalPts.forEach((pts) => {
     ["a", "b"].forEach((end) => {
-      const p2 = pts && pts[end];
+      const p2 = pts && pts[end], far = pts && pts[end === "a" ? "b" : "a"];
       if (!p2 || p2.floor !== f) return;
-      nums.push('<text class="mm-num mm-stair" x="' + p2.x + '" y="' + p2.z +
-        '" font-size="' + u(9) + '">' +
-        ((pts[end === "a" ? "b" : "a"] || {}).floor > p2.floor ? "▲" : "▼") +
-        "</text>");
+      let at = p2;
+      if (shell && far && p2.kind !== "pass") {
+        const F = muStairFrame(p2), c0 = F.pos(-HW / 2, 20), c1 = F.pos(HW / 2, HD);
+        under.push(box("mm-steps", Math.min(c0.x, c1.x), Math.min(c0.z, c1.z), Math.abs(c1.x - c0.x), Math.abs(c1.z - c0.z)));
+        let d = "";
+        for (let k = 0; k < S.N; k += 3) {
+          const q0 = F.pos(-HW / 2, S.F0 + k * S.T), q1 = F.pos(HW / 2, S.F0 + k * S.T);
+          d += "M" + q0.x.toFixed(1) + " " + q0.z.toFixed(1) + "L" + q1.x.toFixed(1) + " " + q1.z.toFixed(1);
+        }
+        under.push('<path class="mm-cross" d="' + d + '"/>');
+        const hw = MU_DOOR_W / 2, q = F.pos(0, 8);
+        doors.push(p2.nx ? box("mm-door", q.x - 34, q.z - hw, 68, 2 * hw) : box("mm-door", q.x - hw, q.z - 34, 2 * hw, 68));
+        at = F.pos(0, HD / 2);
+      }
+      nums.push('<text class="mm-num mm-stair" x="' + at.x + '" y="' + at.z +
+        '" font-size="' + u(9) + '">' + ((far || {}).floor > p2.floor ? "▲" : "▼") + "</text>");
     });
   });
   host.innerHTML =
     '<svg width="' + Math.round(bw * s) + '" height="' + Math.round(bh * s) +
     '" viewBox="' + x0 + " " + z0 + " " + bw + " " + bh +
     '" style="--mm-sw:' + u(1.4) + 'px">' +
-    rects.join("") + doors.join("") + nums.join("") +
+    under.join("") + rects.join("") + doors.join("") + nums.join("") +
     '<g id="mm-cam"><polygon points="0,-' + u(7.5) + " " + u(5) + "," + u(5.5) +
     " 0," + u(2.5) + " -" + u(5) + "," + u(5.5) + '"/></g></svg>';
   MU.map = {
@@ -4625,14 +5231,13 @@ function muMapBuild() {
     MU.cam.x = r.cx;
     MU.cam.z = r.cz;
     // Put down as if you'd walked in: the doorway you'd have come through —
-    // the one toward your old room along the chain — at your back, facing
-    // into the room. Clicking your own room keeps your gaze.
+    // the one with the fewest doors between it and your old room — at your
+    // back, facing into the room. Clicking your own room keeps your gaze.
     if (MU.ri !== ri) {
-      const d = r.doors.find((k) => k.to === (ri > MU.ri ? ri - 1 : ri + 1));
-      if (d) {
-        const dx = r.cx - (d.edge === "z" ? d.c : d.at);
-        const dz = r.cz - (d.edge === "z" ? d.at : d.c);
-        MU.cam.yaw = Math.atan2(dx, -dz);
+      const n = muDoorsFrom(MU.ri), via = r.doors.filter((k) => k.to in n);
+      if (via.length) {
+        const d = via.reduce((p, q) => (n[q.to] < n[p.to] ? q : p));
+        MU.cam.yaw = Math.atan2(d.edge === "x" ? -d.side : 0, d.edge === "z" ? d.side : 0);
       }
       MU.ri = ri;
       muRoomLabel();
@@ -4703,7 +5308,7 @@ function muStairFrame(p) {
 /* The way up, in the lower hall's coordinates (x across, z into the hall,
    y up from its floor; h the heading, 0 facing into the hall). */
 function muStairPath() {
-  const S = MU_STAIR;
+  const S = MU.stair;
   const r = S.FF / (2 * S.N), RUN = (S.N - 1) * S.T, YL = S.N * r;
   const xa = -(S.FW + S.G) / 2, xb = -xa;
   const top = S.F0 + RUN;
@@ -4725,12 +5330,12 @@ function muStairPath() {
 function muClimb(pi, end) {
   const pts = MU.portalPts[pi];
   const a = pts && pts[end], b = pts && pts[end === "a" ? "b" : "a"];
-  if (!a || !b || !MU_STAIR) return;
+  if (!a || !b || !MU.stair) return;
   // the far end's room not lit yet (a climb in the first moments of a
   // visit): take the stairs the old way, through the dark
   if (!MU.gl || !MU.gl.isBuilt(b.ri)) { muPortalJump(pi, end); return; }
   const up = a.kind === "stairup";
-  const FF = MU_STAIR.FF;
+  const FF = MU.stair.FF;
   const FA = muStairFrame(a);
   // the path runs upward in the lower hall; a descent runs it backward,
   // facing the other way
@@ -4818,7 +5423,7 @@ function muClimbStep(ts) {
   MU.cam.yaw = F.yaw(h);
   // the lower end's hall stands on its room's floor; the upper end's is
   // dropped a storey, so its lift is measured down from the upper floor
-  MU.cam.lift = y - (endP.kind === "stairdown" ? MU_STAIR.FF : 0);
+  MU.cam.lift = y - (endP.kind === "stairdown" ? MU.stair.FF : 0);
   if (p >= 1) {
     MU.climb = null;
     MU.cam.lift = 0;
@@ -4916,43 +5521,50 @@ function muApply() {
   return true;
 }
 
-/* Whichever painting you've walked up to and are actually facing, from its
-   front — and once you're close, the full image quietly replaces the thumbnail
-   on the wall. Checked a few times a second, not per frame: nobody crosses a
-   room in a sixtieth of a second. */
-function muNearest(ts) {
-  if (ts - MU.nearTs < 160) return;
+/* A thumbnail on the wall gives way to the full image once you'd see the
+   difference: when a picture you're facing, from its front, takes up more of
+   the screen than the thumbnail has pixels for. A small one does when you walk
+   up to it, a canvas ten metres wide from across the hall. Checked a few times
+   a second, not per frame: nobody crosses a room in a sixtieth of a second;
+   and one at a time, the most stretched first. True while there may be more.
+   Desktop only: a phone never trades its thumbnail up — decoding a view-size
+   JPEG mid-walk is exactly the memory spike its GPU can't absorb, and at a
+   phone's screen size the thumbnail already covers. */
+const MU_THUMB = 560;                // a thumbnail's width, px
+function muSharpen(ts) {
+  if (MU.touch || !MU.gl || MU.climb || ts - MU.nearTs < 160) return false;
   MU.nearTs = ts;
-  const cam = MU.cam;
-  const fx = Math.sin(cam.yaw), fz = -Math.cos(cam.yaw);
-  let best = null, bestScore = 0;
+  const cam = MU.cam, fx = Math.sin(cam.yaw), fz = -Math.cos(cam.yaw);
+  // screen pixels to a centimetre, at one centimetre away
+  const px = window.innerHeight * (window.devicePixelRatio || 1) / 2 / Math.tan(29 * Math.PI / 180) * cam.zoom;
+  const want = [];
   for (const a of MU.arts) {
-    if (MU.rooms[a.ri] && MU.rooms[a.ri].floor !== MU.floor) continue;
+    if (a.ri !== MU.ri && MU.rooms[a.ri].floor !== MU.floor) continue;
     const dx = a.x - cam.x, dz = a.z - cam.z;
-    const dist = Math.hypot(dx, dz) || 1;
-    if (dist > 470) continue;
-    const facing = (dx * fx + dz * fz) / dist;
-    if (facing < 0.7) continue;                    // outside a ~45° look
     if (dx * a.nx + dz * a.nz > -5) continue;      // behind its wall
-    const score = facing / (70 + dist);
-    if (score > bestScore) { bestScore = score; best = a; }
+    // the nearest of it, and whether any of it is in view
+    const t = Math.max(-a.w / 2, Math.min(a.w / 2, dx * a.nz - dz * a.nx));
+    const near = Math.max(60, Math.hypot(dx - a.nz * t, dz + a.nx * t));
+    if (near > 470 && a.ri !== MU.ri) continue;
+    const seen = [0, -0.5, 0.5].some((k) => {
+      const ex = dx + a.nz * a.w * k, ez = dz - a.nx * a.w * k;
+      return (ex * fx + ez * fz) / (Math.hypot(ex, ez) || 1) > 0.7;     // a ~45° look
+    });
+    const stretch = px * a.w / near / MU_THUMB;
+    if (seen && stretch > 1.1) want.push([stretch, a]);
   }
-  // Desktop only: a phone never trades its thumbnail up — decoding a
-  // view-size JPEG mid-walk is exactly the memory spike its GPU can't
-  // absorb, and at a phone's screen size the thumbnail already covers.
-  // Asked on every tick you stand before it: the renderer ignores a repeat,
-  // and after the room has been out of reach (its pictures let go) the
-  // next visit asks again.
-  if (best && !MU.touch && MU.gl && Math.hypot(best.x - cam.x, best.z - cam.z) < 480) {
-    MU.gl.upgrade(best.work.id, viewSrc(best.work));   // walk up close and the full image loads
-  }
+  want.sort((p, q) => q[0] - p[0]);
+  // (the renderer passes over one that has its full image, or is getting it;
+  // once a room has been out of reach the next visit asks again)
+  return want.some(([, a]) => MU.gl.upgrade(a.work.id, viewSrc(a.work)));
 }
 
 /* Where the camera stands to look at a painting properly: square-on, at a
-   distance where it fills the view comfortably. */
+   distance where it fills the view comfortably — well back from a big one. */
 function muGlideTarget(art) {
   // (the view is 58° tall at no zoom, so a painting fills it from here)
-  const d = Math.max(140, Math.min(480, 1.12 * Math.max(art.w, art.h * 1.4)));
+  const top = art.y + art.h / 2 - MU_EYE;
+  const d = Math.max(140, 1.12 * Math.max(art.w, art.h * 1.4), top / Math.tan(27 * Math.PI / 180));
   const r = MU.rooms[art.ri];
   // stand inside the painting's own room, whatever its size
   const x = Math.max(r.cx - r.hx + 50, Math.min(r.cx + r.hx - 50, art.x + art.nx * d));
@@ -5056,11 +5668,11 @@ function muFrame(ts) {
   }
   const wrote = muApply();
   MU.inFrame = false;
-  muNearest(ts);
+  const more = muSharpen(ts);
   // A still museum needs no frames. A second after the last real movement the
   // loop parks — no style writes, no wakeups, a cool phone — and any key,
   // wheel, touch or stroll re-arms it through muWake.
-  if (wrote || MU.glide) MU.moveTs = ts;
+  if (wrote || more || MU.glide) MU.moveTs = ts;
   if (ts - MU.moveTs < 1000) MU.raf = requestAnimationFrame(muFrame);
   else MU.raf = 0;
 }

@@ -116,7 +116,7 @@ export function createWalk(host, opts) {
   const markers = [];
   let view = { floor: 0, ri: 0 };
   let pre = null;
-  const RANGE = touch ? 2 : 4;           // rooms either side kept ready: pictures loaded, probes taken
+  const RANGE = touch ? 2 : 4;           // rooms this many doors off are kept ready: pictures loaded, probes taken
   let unsettled = true;                  // the visitor has moved on: what's kept ready needs another look
   let readyFns = [];
 
@@ -217,7 +217,7 @@ export function createWalk(host, opts) {
     p.rooms.forEach((r, i) => {
       const rm = { i, desc: r, built: false, pending: false, group: null, probe: null, arts: [],
                    halls: [], resident: false, needProbe: false, probedWith: 0, lamps: [],
-                   seen: false, ways: { exit: doorway(r, "exit"), entry: doorway(r, "entry") }, stub: standIn(r) };
+                   seen: false, ways: doorways(r), stub: standIn(r) };
       rooms.push(rm);
       scene.add(rm.stub);
       r.arts = [];
@@ -236,6 +236,7 @@ export function createWalk(host, opts) {
         if (d.pi != null) (ends[d.pi] || []).forEach((j) => { if (j !== rm.i) rm.partners.push(j); });
       });
     });
+    away = hops(view.ri);
     p.targets.forEach((t) => {
       const m = new THREE.Mesh(new THREE.PlaneGeometry(90, 90), markerMat);
       m.rotation.order = "YXZ";
@@ -250,6 +251,25 @@ export function createWalk(host, opts) {
       markers.push(m);
     });
   }
+
+  /* How many doors lie between a room and every other: the storey is a line of
+     rooms, or a ring with the great hall across its middle, so a room's number
+     says nothing about how near it is. `stairs` counts a flight as a door. */
+  let away = [];
+  function hops(from, stairs) {
+    const n = rooms.map(() => Infinity), queue = [from];
+    if (rooms[from]) n[from] = 0;
+    for (let k = 0; k < queue.length && rooms[queue[k]]; k++) {
+      const rm = rooms[queue[k]];
+      rm.ways.map((d) => d.to).concat(stairs ? rm.partners : []).forEach((j) => {
+        if (n[j] < Infinity) return;
+        n[j] = n[rm.i] + 1;
+        queue.push(j);
+      });
+    }
+    return n;
+  }
+  const nextTo = (rm) => rooms.filter((r) => r === rm || rm.ways.some((d) => d.to === r.i));
 
   /* ------------------------------------------------------------ the baker
 
@@ -327,23 +347,21 @@ export function createWalk(host, opts) {
      probe to retake now that a neighbour has arrived. */
   function pump() {
     if (disposed || !plan || busy) return;
+    const far = hops(view.ri, true);
+    const score = (r) => (rooms[view.ri] && rooms[view.ri].partners.includes(r.i) ? 1.5
+      : (r.desc.floor === view.floor ? 0 : 1000) + Math.min(far[r.i], 999));
     const next = rooms.filter((r) => !r.built && !r.pending && !r.failed)
-      .sort((a, b) => score(a) - score(b))[0];
+      .sort((a, b) => score(a) - score(b) || a.i - b.i)[0];
     if (next) { request(next); return; }
     // no probe retakes while a climb is under way: each would be a hitch
     if (pre) return;
     const stale = rooms.find((r) => r.built && (r.needProbe || r.probedWith < neighboursBuilt(r)) &&
-      r.desc.floor === view.floor && Math.abs(r.i - view.ri) <= RANGE);
+      away[r.i] <= RANGE);
     if (stale) {
       capture(stale);
       requestRender();
       setTimeout(pump, 30);
     }
-  }
-  function score(r) {
-    const cur = rooms[view.ri];
-    if (cur && cur.partners && cur.partners.includes(r.i)) return 1.5;
-    return (r.desc.floor === view.floor ? 0 : 1000) + Math.abs(r.i - view.ri);
   }
 
   /* The baker's light map and its lean, read through uv1. */
@@ -461,8 +479,9 @@ export function createWalk(host, opts) {
   function loadArt(rm, e, url, hi) {
     loader.load(url, (t) => {
       if (!rm.resident || disposed) { t.dispose(); if (!hi) e.loaded = false; return; }
-      // a thumbnail that arrives after the full image stays out of its way
-      if (!hi && e.full) { t.dispose(); return; }
+      // a thumbnail that arrives after the full image stays out of its way, and
+      // a full image nobody is near enough for any more is let go
+      if (hi ? !e.hi : e.full) { t.dispose(); return; }
       t.colorSpace = THREE.SRGBColorSpace;
       t.anisotropy = renderer.capabilities.getMaxAnisotropy();
       if (e.cmat.map && e.cmat.map !== placeholder) e.cmat.map.dispose();
@@ -519,6 +538,8 @@ export function createWalk(host, opts) {
         }
       }
     });
+    // the GPU lets go of its baked light too, until the room is next drawn
+    if (!on) [rm].concat(rm.halls).forEach((p) => { p.lm.light.dispose(); p.lm.lean.dispose(); });
   }
 
   /* -------------------------------------------------------------- probes */
@@ -533,14 +554,14 @@ export function createWalk(host, opts) {
   const lampGeo = new THREE.SphereGeometry(9, 12, 8);
   const lampMat = finish(new THREE.MeshBasicMaterial({ color: new THREE.Color(26, 24, 21.5) }));
   function neighboursBuilt(rm) {
-    return rooms.filter((r) => r.built && r.desc.floor === rm.desc.floor && Math.abs(r.i - rm.i) <= 1).length;
+    return nextTo(rm).filter((r) => r.built).length;
   }
   function capture(rm) {
     if (!rm.built) return;
     const balls = new THREE.Group();
-    const vis = rooms.map((r) => (r.group || r.stub).visible);
+    const vis = rooms.map((r) => (r.group || r.stub).visible), about = nextTo(rm);
     rooms.forEach((r) => {
-      const near = r.desc.floor === rm.desc.floor && Math.abs(r.i - rm.i) <= 1;
+      const near = about.includes(r);
       (r.group || r.stub).visible = near;
       if (near) r.lamps.forEach((p) => {
         const b = new THREE.Mesh(lampGeo, lampMat);
@@ -570,6 +591,7 @@ export function createWalk(host, opts) {
   /* ---------------------------------------------------------------- view */
   function setView(floor, ri) {
     view = { floor, ri };
+    away = hops(ri);
     applyView();
     pump();
   }
@@ -581,41 +603,44 @@ export function createWalk(host, opts) {
   const overlaps = (a, b) =>
     Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0) > 10 && Math.min(a.z1, b.z1) - Math.max(a.z0, b.z0) > 10;
 
-  /* A room's way on to the next ("exit") or back to the last ("entry"): the
-     middle of the doorway, the way out through it, and its two jambs. */
+  /* A room's open doorways, each with the room it leads to, the middle of the
+     opening, the way out through it, and its two jambs. */
   const WALLS = { n: [0, -1], s: [0, 1], e: [1, 0], w: [-1, 0] };
-  function doorway(r, kind) {
-    const d = r.doors.find((q) => q.kind === kind);
-    if (!d) return null;
-    const [ox, oz] = WALLS[d.wall], ax = -oz, az = ox, h = d.ow / 2 + 4;
-    const x = r.cx + ox * r.W / 2 + ax * (d.at || 0), z = r.cz + oz * r.D / 2 + az * (d.at || 0);
-    return { x, z, ox, oz, jambs: [[x - ax * h, z - az * h], [x + ax * h, z + az * h]] };
+  function doorways(r) {
+    return r.doors.filter((d) => d.to != null).map((d) => {
+      const [ox, oz] = WALLS[d.wall], ax = -oz, az = ox, h = d.ow / 2 + 4;
+      const x = r.cx + ox * r.W / 2 + ax * (d.at || 0), z = r.cz + oz * r.D / 2 + az * (d.at || 0);
+      return { to: d.to, x, z, ox, oz, jambs: [[x - ax * h, z - az * h], [x + ax * h, z + az * h]] };
+    });
   }
-  /* The rooms in sight from a point in the visitor's room, nearest first. They
-     stand in a chain, each a door from the next, so it's a matter of plan: a
-     doorway leaves a wedge of the view open, the one after it a wedge of that,
-     and where nothing is left the chain is out of sight. */
+  /* The rooms in sight from a point in the visitor's room, nearest first, each
+     with the room it's seen through. It's a matter of plan: a doorway leaves a
+     wedge of the view open, one in the room after it a wedge of that, and
+     where nothing is left there is nothing more to see that way. */
   const SILL = 60;               // nearer a doorway than this, everything beyond it is open
   const turn = (a, b) => a[0] * b[1] - a[1] * b[0];
   function inSight(p) {
     const seen = [];
-    [["exit", 1], ["entry", -1]].forEach(([kind, step]) => {
-      let l = null, r = null;    // the wedge still open; at first, all round
-      for (let i = view.ri; rooms[i + step] && rooms[i + step].desc.floor === view.floor; i += step) {
-        const d = rooms[i].ways[kind];
-        if (!d) break;
+    // l and r bound the wedge still open; at first it's all round
+    const beyond = (path, l, r) => {
+      const i = path[path.length - 1];
+      rooms[i].ways.forEach((d) => {
+        if (path.includes(d.to)) return;
         const off = (d.x - p.x) * d.ox + (d.z - p.z) * d.oz;
-        if (i !== view.ri || off > SILL) {
-          if (off <= 0) break;                    // that door is seen from behind, if at all
-          const [a, b] = d.jambs.map((q) => [q[0] - p.x, q[1] - p.z]);
-          if (!l || turn(l, a) > 0) l = a;
-          if (!r || turn(b, r) > 0) r = b;
-          if (turn(l, r) <= 0) break;
+        let a = l, b = r;
+        if (path.length > 1 || off > SILL) {
+          if (off <= 0) return;                   // that door is seen from behind, if at all
+          const [q0, q1] = d.jambs.map((q) => [q[0] - p.x, q[1] - p.z]);
+          if (!a || turn(a, q0) > 0) a = q0;
+          if (!b || turn(q1, b) > 0) b = q1;
+          if (turn(a, b) <= 0) return;
         }
-        seen.push([i + step, step]);
-      }
-    });
-    return seen.sort((a, b) => Math.abs(a[0] - view.ri) - Math.abs(b[0] - view.ri));
+        seen.push({ i: d.to, via: i, n: path.length });
+        beyond(path.concat(d.to), a, b);
+      });
+    };
+    if (rooms[view.ri]) beyond([view.ri], null, null);
+    return seen.sort((a, b) => a.n - b.n);
   }
   /* Shows what can be seen from p and hides the rest. A room is drawn only
      where nothing nearer already stands, the room you're in and what's behind
@@ -625,13 +650,13 @@ export function createWalk(host, opts) {
     const cur = rooms[view.ri];
     if (!cur) return;
     const taken = cur.halls.map((h) => h.box);
-    const list = [cur], ended = {};
+    const list = [cur];
     taken.push(footprint(cur));
-    inSight(p).forEach(([i, step]) => {
-      const fp = footprint(rooms[i]);
-      if (ended[step] || taken.some((t) => overlaps(fp, t))) { ended[step] = true; return; }
+    inSight(p).forEach(({ i, via }) => {
+      const r = rooms[i], fp = footprint(r);
+      if (list.includes(r) || !list.includes(rooms[via]) || taken.some((t) => overlaps(fp, t))) return;
       taken.push(fp);
-      list.push(rooms[i]);
+      list.push(r);
     });
     rooms.forEach((r) => {
       r.seen = list.includes(r);
@@ -674,11 +699,17 @@ export function createWalk(host, opts) {
      those a climb is going to, and lets all the others' go. */
   function settle() {
     unsettled = false;
+    const ahead = pre && hops(pre.ri);
     rooms.forEach((r) => {
       if (!r.built) return;
-      const keep = r.seen || (r.desc.floor === view.floor && Math.abs(r.i - view.ri) <= RANGE) ||
-        (pre != null && r.desc.floor === pre.floor && Math.abs(r.i - pre.ri) <= 1);
+      const keep = r.seen || away[r.i] <= RANGE || (ahead && ahead[r.i] <= 1);
       makeResident(r, keep);
+      // full images are big: past the next room, thumbnails do again
+      if (keep && !r.seen && away[r.i] > 1) r.arts.forEach((e) => {
+        if (!e.hi) return;
+        e.hi = e.full = false;
+        loadArt(r, e, e.art.src, false);
+      });
       // a probe is a few megabytes of the GPU's memory: a room out of reach
       // lets its go, and takes a fresh one when it's back
       if (!keep && r.probeRT) {
@@ -745,14 +776,17 @@ export function createWalk(host, opts) {
     return null;
   }
 
+  /* True if it set a picture's full image loading. */
   function upgrade(id, url) {
     for (const rm of rooms) {
       for (const e of rm.arts) {
         if (e.art.id !== id || e.hi || !rm.resident) continue;
         e.hi = true;
         loadArt(rm, e, url, true);
+        return true;
       }
     }
+    return false;
   }
 
   function dispose() {
