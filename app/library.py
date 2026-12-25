@@ -13,7 +13,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from . import config
+from . import config, thumbs
 from .names import (safe_name, era_from, parse_year, clean_title_text,
                     artist_sort_key, strip_diacritics, particle_case_score,
                     fold, diacritic_count)
@@ -27,8 +27,8 @@ _lock = threading.RLock()
 _state = {"scanned_at": 0.0, "works": [], "by_id": {}, "src_ids": set()}
 _TTL = 2.0
 
-# Cache each file's (width, height) so repeated scans don't re-open images.
-# Keyed by rel path -> (mtime_int, (w, h) | None).
+# Cache what each file's header says so repeated scans don't re-open images.
+# Keyed by rel path -> (mtime_int, (w, h) | None, colors need converting to sRGB).
 _dim_cache = {}
 
 
@@ -48,19 +48,21 @@ def readable_image(path):
         return None
 
 
-def _image_dims(path, rel, mtime):
+def _image_header(path, rel, mtime):
+    """((width, height) | None, whether its colors need converting to sRGB)."""
     m = int(mtime)
     cached = _dim_cache.get(rel)
     if cached and cached[0] == m:
-        return cached[1]
-    dims = None
+        return cached[1:]
+    dims, to_srgb = None, False
     try:
         with Image.open(str(path)) as im:
             dims = im.size  # read from the header; no full decode
+            to_srgb = thumbs.needs_srgb(im)
     except Exception:
         dims = None
-    _dim_cache[rel] = (m, dims)
-    return dims
+    _dim_cache[rel] = (m, dims, to_srgb)
+    return dims, to_srgb
 
 def parse_cm(v):
     """A physical dimension in centimetres as a positive number, or None for 'not
@@ -136,7 +138,7 @@ def _work_from_file(path, artist_dir_name):
     date_text = meta.get("date") or f_date
     year = meta.get("year") or parse_year(date_text)
     st = path.stat()
-    dims = _image_dims(path, rel, st.st_mtime)
+    dims, to_srgb = _image_header(path, rel, st.st_mtime)
     return {
         "id": wid,
         "rel": rel,
@@ -176,6 +178,10 @@ def _work_from_file(path, artist_dir_name):
         "source_url": None if config.PUBLIC else meta.get("source_url"),
         "mtime": st.st_mtime,
         "size": st.st_size,
+        # Its colors are in a wider space than sRGB, so its smaller copies are
+        # converted. Named in their file names and their URLs (imgVer in app.js),
+        # so that neither cache goes on showing a copy made before they were.
+        "to_srgb": to_srgb,
     }
 
 

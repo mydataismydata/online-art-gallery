@@ -123,9 +123,11 @@ function errbox(e) {
 
 /* Cache-busting image URLs: ?v=<mtime> names an exact rendering, so the browser
    may cache it forever (the server marks versioned image URLs immutable) yet
-   refetches when the file changes. thumb = grid, view = fullscreen (screen-
-   sized), orig = full resolution. */
-function imgVer(w) { return "?v=" + Math.floor(w.mtime || 0); }
+   refetches when the file changes. A picture the server converts to sRGB says so
+   too, or a browser would keep the muted copy it fetched before there was any
+   converting. thumb = grid, view = fullscreen (screen-sized), orig = full
+   resolution. */
+function imgVer(w) { return "?v=" + Math.floor(w.mtime || 0) + (w.to_srgb ? "-srgb" : ""); }
 function thumbSrc(w) { return "/thumb/" + w.id + imgVer(w); }
 function viewSrc(w) { return "/img/" + w.id + imgVer(w); }
 function origSrc(w) { return "/orig/" + w.id + imgVer(w); }
