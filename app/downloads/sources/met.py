@@ -14,16 +14,22 @@ HINT = ("Searches the Metropolitan Museum of Art's CC0 open-access collection fo
 PLACEHOLDER = "Artist name, e.g. Johannes Vermeer"
 
 BASE = "https://collectionapi.metmuseum.org/public/collection/v1"
+# The Met retired v1/search on 2026-10-01; the objects stayed where they were. The new
+# search hands out ids a page at a time, and never more than a query's first 10,000.
+SEARCH = "https://collectionapi.metmuseum.org/public/collection/v1.1/search"
+PAGE = 500
+REACH = 10000
 
-ENDPOINTS = (("Search", BASE + "/search"), ("Object", BASE + "/objects/{id}"))
+ENDPOINTS = (("Search", SEARCH), ("Object", BASE + "/objects/{id}"))
 CONFIG = [
     {"key": "type_keywords", "label": "Accepted object types", "type": "text", "default": "painting",
      "help": "Comma-separated keywords, matched as substrings against each object's "
              "classification and objectName. Blank accepts every type."},
     {"key": "public_domain_only", "label": "Public-domain (CC0) only", "type": "bool", "default": True,
      "help": "Skip anything the Met doesn't flag as public domain."},
-    {"key": "max_scan", "label": "Max objects to scan", "type": "int", "default": 4000, "min": 100, "max": 20000,
-     "help": "Search can return thousands of ids; each is fetched one at a time, so this caps the work."},
+    {"key": "max_scan", "label": "Max objects to scan", "type": "int", "default": 4000, "min": 100, "max": REACH,
+     "help": "Search can return thousands of ids; each is fetched one at a time, so this caps the work. "
+             "The Met gives out 10,000 at most."},
 ]
 
 
@@ -32,16 +38,26 @@ def run(job):
     hooks = job_hooks(job, "the Met")
     cfg = tuning.effective(ID, CONFIG)
     keywords = [k.strip().lower() for k in cfg["type_keywords"].split(",") if k.strip()]
-    data = fetch_json(sess, BASE + "/search", {
-        "artistOrCulture": "true",
-        "hasImages": "true",
-        "q": job.query,
-    }, **hooks)
-    ids = data.get("objectIDs") or []
-    job.log("Met search returned %d objects; checking each for public-domain paintings…" % len(ids))
-    if len(ids) > cfg["max_scan"]:
-        job.log("Capping scan at the first %d objects." % cfg["max_scan"])
-        ids = ids[:cfg["max_scan"]]
+    ids, total = [], None
+    while total is None or len(ids) < min(total, cfg["max_scan"]):
+        if job.cancelled:
+            return
+        data = fetch_json(sess, SEARCH, {
+            "artistOrCulture": "true",
+            "hasImages": "true",
+            "q": job.query,
+            "offset": len(ids),
+            "limit": min(PAGE, cfg["max_scan"] - len(ids)),
+        }, **hooks)
+        if total is None:
+            total = data.get("total") or 0
+            job.log("Met search returned %d objects; checking each for public-domain paintings…" % total)
+        page = data.get("objectIDs")
+        if not page:
+            break
+        ids += page
+    if total > len(ids):
+        job.log("Capping scan at the first %d objects." % len(ids))
 
     max_items = job.opts.get("max_items")
     for i, oid in enumerate(ids):
