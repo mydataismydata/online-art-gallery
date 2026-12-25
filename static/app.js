@@ -3950,6 +3950,12 @@ async function collectionRoomArrangeView(cid, keepScroll) {
 const MU_EYE = 158;                  // eye height off the floor, cm
 const MU_HANG = 150;                 // centre line the art hangs on, cm
 const MU_FRAME = 9;                  // frame moulding width round the canvas, cm
+// A painting photographed in its own frame wears that one, and nothing else
+// does: which of the walk's frames it is (museum3d/arch.js FRAMES), and how
+// wide. Looked up by `pid`, the id a work has in both galleries.
+const MU_OWN_FRAME = {
+  "231cfb468a68d313": { kind: 2, w: 12 },      // Rubens, The Death of Adonis
+};
 const MU_LBL_W = 22, MU_LBL_H = 14;  // the wall placard beside each piece, cm
 const MU_WALL_H = 380;               // walls rise at least this far before the vault springs
 // Passages between rooms are round arches, generous like a palace's: the
@@ -4009,14 +4015,21 @@ function muArtSize(w) {
   return { h: h, l: l, est: true };
 }
 
+/* The frame a work wears. Of the two that any may, which one is its own to
+   keep: hashed from the id, so a wall mixes frames but every painting keeps
+   its frame visit after visit. */
+function muFrameOf(w) {
+  return MU_OWN_FRAME[w.pid] || { kind: parseInt(w.id.slice(0, 6), 16) % 2, w: MU_FRAME };
+}
+
 /* A slot is what occupies one width of wall: one framed work, or a vertical
    pile of consecutive works — in a normal room two small pieces at most, in a
    stacked room the salon wall: up to three high, and taller pieces join. */
 const MU_STACK_MAX = 320;            // a pile's whole height, frames and air included
 function muSlots(works, layout, walls) {
-  const F2 = MU_FRAME * 2;
   const sized = works.map((w) =>
-    Object.assign({ work: w, pin: (walls || {})[w.id] || null }, muArtSize(w)));
+    Object.assign({ work: w, pin: (walls || {})[w.id] || null, frame: muFrameOf(w) }, muArtSize(w)));
+  const tall = (s) => s.h + 2 * s.frame.w, wide = (s) => s.l + 2 * s.frame.w;      // frame and all
   const slots = [];
   // Only a piece we KNOW fits the pile may stack: an unmeasured work hangs at
   // an assumed size, and guessing a painting small enough to pile up is
@@ -4028,18 +4041,18 @@ function muSlots(works, layout, walls) {
   const most = layout === "stacked" ? 3 : 2;
   for (let i = 0; i < sized.length; i++) {
     const items = [sized[i]];
-    let S = sized[i].h + F2;
+    let S = tall(sized[i]);
     while ((layout === "normal" || layout === "stacked") &&
            okay(items[0]) && items.length < most) {
       const nxt = sized[i + 1];
       if (!nxt || !okay(nxt) || nxt.pin !== items[0].pin) break;
-      if (S + nxt.h + F2 + MU_STACK_GAP > MU_STACK_MAX) break;
+      if (S + tall(nxt) + MU_STACK_GAP > MU_STACK_MAX) break;
       items.push(nxt);
-      S += nxt.h + F2 + MU_STACK_GAP;
+      S += tall(nxt) + MU_STACK_GAP;
       i++;
     }
     slots.push({ items: items, pin: items[0].pin, idx: slots.length,
-                 w: items.reduce((t, s) => Math.max(t, s.l), 0) + F2, h: S });
+                 w: items.reduce((t, s) => Math.max(t, wide(s)), 0), h: S });
   }
   return slots;
 }
@@ -4579,7 +4592,7 @@ function muHangRoom(g, ri) {
       // the floor, stopping short of the springing line's own (the room
       // itself has grown to make that always possible). A single work is a
       // pile of one, so it sits exactly on the line.
-      const hs = slot.items.map((it) => it.h + 2 * MU_FRAME);
+      const hs = slot.items.map((it) => it.h + 2 * it.frame.w);
       const S = hs.reduce((a, b) => a + b, 0) + MU_STACK_GAP * (hs.length - 1);
       let top = Math.min(Math.max(MU_HANG, MU_FLOOR_PAD + S / 2),
                          (g.H - MU_CROWN_PAD) - S / 2) + S / 2;
@@ -4591,7 +4604,7 @@ function muHangRoom(g, ri) {
         const cy = top - hs[k] / 2;
         muArtPlace(it, x, cy, z, seg, ri, {
           x: seg.cx + ax * cl + nx * off, z: seg.cz + az * cl + nz * off,
-          y: cy - it.h / 2 - MU_FRAME + MU_LBL_H / 2,
+          y: cy - it.h / 2 - it.frame.w + MU_LBL_H / 2,
         });
         top -= hs[k] + MU_STACK_GAP;
       });
@@ -4604,7 +4617,7 @@ function muHangRoom(g, ri) {
    placards, glides — in world coordinates, the room's offset applied) and
    its entry in the renderer's plan, placard text included. */
 function muArtPlace(item, x, cy, z, seg, ri, lb) {
-  const fw = item.l + 2 * MU_FRAME, fh = item.h + 2 * MU_FRAME;
+  const fw = item.l + 2 * item.frame.w, fh = item.h + 2 * item.frame.w;
   const rad = seg.rot * Math.PI / 180;
   const pl = MU.place;
   const w = item.work;
@@ -4615,9 +4628,7 @@ function muArtPlace(item, x, cy, z, seg, ri, lb) {
   MU.plan.arts.push({
     ri: ri, id: w.id, wall: seg.wall, x: wx, z: wz, cy: cy, cw: item.l, ch: item.h,
     nx: Math.sin(rad), nz: Math.cos(rad),
-    // Which frame a work wears is its own to keep: hashed from the id, so a
-    // wall mixes frames but every painting keeps its frame visit after visit.
-    frame: parseInt(w.id.slice(0, 6), 16) % 2,
+    frame: item.frame.kind,
     src: thumbSrc(w),
     lx: pl.cx + lb.x, ly: lb.y, lz: pl.cz + lb.z,
     label: {

@@ -294,10 +294,16 @@ function canvasTexture(cv, srgb) {
    inner edge too, and the opening is empty. Both edges are replaced by the
    clean gilding next to them, turned back on itself, and so is the opening,
    so nothing pale or black can creep in where the moulding ends. `f` says how
-   wide each side's strip is, in pixels (arch.js). */
+   wide each side's strip is, in pixels (arch.js).
+   A frame that belongs to one painting comes ready: its four `rails` whole,
+   one under the other, each running the way the moulding does with its sight
+   edge uppermost, then plain gilding for its `outer` side and its name
+   `plate`. Each is x, y, width, height; the plate's last is pixels to the cm. */
 export const FRAME_PNG = [
   { W: 1332, H: 459, t: 62, r: 64, b: 62, l: 66 },
   { W: 647, H: 807, t: 114, r: 111, b: 110, l: 113 },
+  { W: 4096, H: 596, rails: { b: [0, 4, 4096, 141], t: [0, 153, 4096, 141], r: [0, 302, 2770, 141], l: [0, 451, 2770, 141] },
+    outer: [2782, 306, 1306, 64], plate: [2790, 459, 332, 89, 16.7] },
 ];
 export function frameTexture(image, f) {
   const W = image.width, H = image.height;

@@ -69,11 +69,12 @@ export function createWalk(host, opts) {
   const placeholder = new THREE.DataTexture(new Uint8Array([42, 38, 34, 255]), 1, 1);
   placeholder.colorSpace = THREE.SRGBColorSpace;
   placeholder.needsUpdate = true;
-  // the photographed gilt frames, gold until they arrive
+  // the photographed gilt frames, gold until they arrive: the two that any
+  // painting may wear at once, one painting's own when its room is hung
   const goldPx = new THREE.DataTexture(new Uint8Array([176, 138, 70, 255]), 1, 1);
   goldPx.colorSpace = THREE.SRGBColorSpace;
   goldPx.needsUpdate = true;
-  const frameTex = [goldPx, goldPx];
+  const frameTex = FRAME_PNG.map(() => goldPx);
   const frameMats = [];
   const loadShared = (url, fn) => loader.load(url, (t) => {
     if (disposed) { t.dispose(); return; }
@@ -82,11 +83,18 @@ export function createWalk(host, opts) {
     fn(t);
     requestRender();
   });
-  ["/static/img/frame1.webp", "/static/img/frame2.webp"].forEach((url, k) => loadShared(url, (t) => {
-    frameTex[k] = frameTexture(t.image, FRAME_PNG[k]);
-    t.dispose();
-    frameMats.forEach((m) => { if (m.userData.frame === k) m.map = frameTex[k]; });
-  }));
+  const asked = [];
+  const wantFrame = (k) => {
+    if (asked[k]) return;
+    asked[k] = true;
+    loadShared("/static/img/frame" + (k + 1) + ".webp", (t) => {
+      frameTex[k] = FRAME_PNG[k].rails ? t : frameTexture(t.image, FRAME_PNG[k]);
+      if (frameTex[k] !== t) t.dispose();
+      frameMats.forEach((m) => { if (m.userData.frame === k) m.map = frameTex[k]; });
+    });
+  };
+  wantFrame(0);
+  wantFrame(1);
   // the grain of the oak: the walk opens once it has come, or has had its
   // chance, so that a floor never changes under the visitor's feet
   let grain = false;
@@ -405,9 +413,10 @@ export function createWalk(host, opts) {
   function extras(M) {
     M.frontDoor = frontDoorMat;
     M.pick = pickMat;
-    M.frame0.userData.frame = 0;
-    M.frame1.userData.frame = 1;
-    frameMats.push(M.frame0, M.frame1);
+    frameTex.forEach((_, k) => {
+      M["frame" + k].userData.frame = k;
+      frameMats.push(M["frame" + k]);
+    });
     return M;
   }
 
@@ -453,7 +462,9 @@ export function createWalk(host, opts) {
       const canvas = new THREE.Mesh(geometryFrom(pa.canvas), cmat);
       canvas.userData.pick = { kind: "art", id: art.id };
       group.add(canvas);
-      const frame = new THREE.Mesh(geometryFrom(pa.frame), (art.frame || 0) % 2 ? M.frame1 : M.frame0);
+      const kind = frameTex[art.frame] ? art.frame : 0;
+      wantFrame(kind);
+      const frame = new THREE.Mesh(geometryFrom(pa.frame), M["frame" + kind]);
       frame.userData.pick = { kind: "art", id: art.id };
       group.add(frame);
       const entry = { art, canvas, cmat, frame, label: null, loaded: false, hi: false, full: false };

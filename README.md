@@ -78,7 +78,9 @@ deep through the wall and framed in a stepped limestone architrave on a low
 stone base; oak-board floors with a slim oak skirting; green exit signs over
 the ways back out. Each painting hangs to scale in a gilt frame, lit by its own
 spotlight, with a small placard beside it, and between storeys a real oak
-staircase climbs a two-storey stair hall.
+staircase climbs a two-storey stair hall. One painting, Rubens's *Death of
+Adonis*, hangs in its own frame, modelled from the photograph it came in: the
+reeds, the oak leaves and the name plate.
 
 It's drawn with WebGL ([three.js](https://threejs.org), MIT, vendored in
 `static/vendor/three/` and only fetched when someone walks in). Every room's

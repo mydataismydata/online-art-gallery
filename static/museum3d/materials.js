@@ -488,12 +488,14 @@ export function roomMaterials(tex, lm, probe, colour, frames, kit, smooth) {
     oakLit: std({ color: 0xffffff, map: tex.oakMap.texture, roughness: 0.44, metalness: 0 }),
     metalWhite: std({ color: 0xe9e7e2, roughness: 0.38, metalness: 0.15 }),
     steel: std({ color: 0xb9b8b4, roughness: 0.3, metalness: 1 }),
-    // the two photographed gilt frames on their mouldings: the photograph
+    // the photographed gilt frames on their mouldings: the photograph
     // carries the gilding and carving, the light map the lamp, the probe a
     // little burnish
     frame0: std(Object.assign({ map: frames[0], color: 0xffffff, roughness: 0.42, metalness: 0.3,
                                 vertexColors: true, envMapIntensity: 0.9 }, baked)),
     frame1: std(Object.assign({ map: frames[1], color: 0xffffff, roughness: 0.46, metalness: 0.3,
+                                vertexColors: true, envMapIntensity: 0.9 }, baked)),
+    frame2: std(Object.assign({ map: frames[2], color: 0xffffff, roughness: 0.42, metalness: 0.3,
                                 vertexColors: true, envMapIntensity: 0.9 }, baked)),
     red: std({ color: 0xa3120f, roughness: 0.45, metalness: 0 }),
     // Light itself: glowing faces that tone mapping rolls off to white.

@@ -1124,35 +1124,50 @@ function bakeMoulding(s, it, ctx) {
 
    A frame's photograph carries its carving; its light comes from a small
    baked plane, and each facet of the moulding takes more or less of it by
-   the way it faces and what its neighbours hide. */
+   the way it faces and what its neighbours hide. Where there is carving in
+   relief, every point of it faces its own way. */
 function shadeFrame(pa, ctx) {
   const { geo, sides, n, facets } = pa.facets;
   sides.forEach((sd, si) => {
-    const p = sd.at, light = [];
-    const at = (f) => {
-      const c = Math.cos(f), s = Math.sin(f);
-      const m = [0, 1, 2].map((k) => n[k] * c + sd.out[k] * s);
-      ctx.soft(p[0], p[1], p[2], m[0], m[1], m[2], null, six);
+    const p = sd.at;
+    // the soft light on a face leaning off the wall toward `axis`, by how far
+    const leaning = (axis) => {
+      const light = FACINGS.map((f) => {
+        const c = Math.cos(f), s = Math.sin(f);
+        const m = [0, 1, 2].map((k) => n[k] * c + axis[k] * s);
+        ctx.soft(p[0], p[1], p[2], m[0], m[1], m[2], null, six);
+        return [six[0], six[1], six[2]];
+      });
+      const at = (f) => {
+        const b = [1, Math.cos(f), Math.sin(f), Math.cos(2 * f), Math.sin(2 * f)], e = [0, 0, 0];
+        for (let c = 0; c < 3; c++) for (let m = 0; m < 5; m++) for (let q = 0; q < 5; q++) e[c] += b[m] * FACE_INV[m][q] * light[q][c];
+        return e;
+      };
+      return { flat: light[2], at };
+    };
+    const lampOn = (x, y, z) => {
+      lampLight(ctx.lamps, p[0], p[1], p[2], x, y, z, null, six);
       return [six[0], six[1], six[2]];
     };
-    FACINGS.forEach((f) => light.push(at(f)));
-    const lampAt = (f) => {
-      const c = Math.cos(f), s = Math.sin(f);
-      lampLight(ctx.lamps, p[0], p[1], p[2], n[0] * c + sd.out[0] * s, n[1] * c + sd.out[1] * s, n[2] * c + sd.out[2] * s, null, six);
-      return [six[0], six[1], six[2]];
-    };
-    const flat = light[2], flatLamp = lampAt(0);
-    facets.forEach((fc, k) => {
-      const f = Math.atan2(fc.nc, fc.np);
-      const b = [1, Math.cos(f), Math.sin(f), Math.cos(2 * f), Math.sin(2 * f)];
-      const lp = lampAt(f), tint = [0, 0, 0];
-      for (let c = 0; c < 3; c++) {
-        let e = 0;
-        for (let m = 0; m < 5; m++) for (let q = 0; q < 5; q++) e += b[m] * FACE_INV[m][q] * light[q][c];
-        const lit = Math.max(0, e) * fc.vis + (1 - fc.vis) * 0.35 * flat[c] + lp[c];
-        tint[c] = clamp(lit / Math.max(1e-3, flat[c] + flatLamp[c]), 0.18, 1.7);
+    const { flat, at: outward } = leaning(sd.out), flatLamp = lampOn(n[0], n[1], n[2]);
+    let lengthways = null;
+    const share = (c, lit) => clamp(lit / Math.max(1e-3, flat[c] + flatLamp[c]), 0.18, 1.7);
+    facets.forEach(({ side, face, from, to }) => {
+      if (side !== si) return;
+      if (face) {
+        const f = Math.atan2(face.nc, face.np), c = Math.cos(f), s = Math.sin(f);
+        const e = outward(f), lp = lampOn(n[0] * c + sd.out[0] * s, n[1] * c + sd.out[1] * s, n[2] * c + sd.out[2] * s);
+        const tint = e.map((v, k) => share(k, Math.max(0, v) * face.vis + (1 - face.vis) * 0.35 * flat[k] + lp[k]));
+        for (let v = from; v < to; v++) for (let k = 0; k < 3; k++) geo.c[3 * v + k] = tint[k];
+        return;
       }
-      geo.tintFacet(si, k, tint);
+      lengthways = lengthways || leaning(sd.dir).at;
+      for (let v = from; v < to; v++) {
+        const x = geo.n[3 * v], y = geo.n[3 * v + 1], z = geo.n[3 * v + 2];
+        const dot3 = (a) => x * a[0] + y * a[1] + z * a[2], up = dot3(n);
+        const e = outward(Math.atan2(dot3(sd.out), up)), l = lengthways(Math.atan2(dot3(sd.dir), up)), lp = lampOn(x, y, z);
+        for (let k = 0; k < 3; k++) geo.c[3 * v + k] = share(k, Math.max(0, e[k] + l[k] - flat[k]) + lp[k]);
+      }
     });
   });
 }

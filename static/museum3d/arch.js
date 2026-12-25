@@ -35,10 +35,10 @@ import { Geo, add, sub, mul, dot, norm, comb, UP, DOWN, box, obox, cylinder, dis
 import { profile, runMoulding, horizon, ovolo, cavetto, join } from "./mould.js";
 import { PLASTER_RGB, CEILING_RGB, FLOOR_RGB, STONE_RGB, OAK_RGB, finished, hexToLinear } from "./materials.js";
 import { PLASTER_TILE, STONE_TILE, OAK_TILE, STAVES, FRAME_PNG } from "./textures.js";
+import { LEAVES } from "./oakleaves.js";
 
 export const REVEAL = 40;          // the walls' thickness at a doorway, cm (keep = MU_REVEAL)
 const STONE_W = 24;                // the limestone architrave's width round a door
-const FRAME_W = 9;                 // picture frame moulding width (keep = MU_FRAME)
 const E_ART = Math.PI * 0.3;       // irradiance a spotlight lays on its painting's centre: a lift, not a blaze
 const WARM = [1.0, 0.96, 0.905];   // the spots' 3800 K
 export const WASH = [1.0, 0.97, 0.93];    // the cove's, and the downlights'
@@ -686,44 +686,102 @@ export function buildSkirting(w, S, plain) {
    A gilt moulding run round the canvas and mitred at the corners: a profile
    of (out from the sight edge, proud of the wall) points extruded along each
    side, every side lengthening with its distance out so the corners meet on
-   the diagonal. Two profiles, as the walk always had two frames. */
-const PROFILES = [
+   the diagonal. The first two any painting may wear; one after them belongs
+   to a single painting, the frame it was photographed in (app.js says whose).
+   `w` is the moulding's width (keep = MU_FRAME, MU_OWN_FRAME). */
+
+/* Rubens's Death of Adonis: gilt reeds bound with oak leaves, measured off
+   the museum's own photograph. From the sight edge out: the lip, a strip of
+   shallow mouldings, a deep hollow, six reeds laid over a cushion, a bead, a
+   flat band. The grooves between the reeds lie where the picture has them. */
+const GROOVES = [[3.57, 3.6], [4.48, 4.95], [5.58, 5.95], [6.85, 6.4], [8.0, 6.2], [9.25, 5.45], [10.07, 4.75], [10.56, 4.45]];
+const reed = ([c0, p0], [c1, p1]) => [0, 0.15, 0.32, 0.5, 0.68, 0.85, 1].map((t) => {
+  const r = 0.9 * t * (1 - t);                          // how far it rounds over the chord
+  return [c0 + (c1 - c0) * t - (p1 - p0) * r, p0 + (p1 - p0) * t + (c1 - c0) * r];
+});
+const OAK_LEAVES = {
+  w: 12,
+  strips: [
+    [[0, 1.4], [0.07, 2.2], [0.2, 2.55]],
+    [[0.2, 2.55], [0.48, 2.5], [0.78, 2.66], [1.2, 2.45], [1.5, 2.55], [1.78, 2.78], [2.0, 2.74]],
+    [[2.0, 2.74], [2.15, 2.86], [2.35, 2.9], [2.52, 2.8], [2.64, 2.55]],
+    [[2.64, 2.55], [2.8, 2.2], [3.1, 2.05], [3.45, 2.35], [3.57, 3.6]],
+    ...GROOVES.slice(1).map((g, k) => reed(GROOVES[k], g)),
+    [[10.56, 4.45], [11.42, 4.45]],
+    [[11.42, 4.45], [11.52, 4.25], [11.8, 4.15], [12, 3.9]],
+    [[12, 3.9], [12, 0]],
+  ],
+  // what is carved over them, and the level it lies on: the backs of the
+  // reeds, and straight across the hollow
+  carved: LEAVES,
+  over: [[2, 2.8], [2.6, 3], [3.7, 4.5], [4.8, 5.7], [6.1, 6.46], [7.46, 6.55], [8.8, 6.1], [9.8, 5.28], [10.4, 4.7], [11.4, 4.45], [12, 3.9]],
+  // the brass plate on its foot rail, laid from the inner strip (`top`) onto
+  // the carving (`foot`), so its face tips up toward whoever reads it; how far
+  // off the rail's middle it sits, and its outline in cm across and down
+  plate: { mid: 0.67, top: [1.1, 2.95], foot: [6.1, 7.2], thick: 0.14, edge: plateEdge(), high: 4.98 },
+};
+/* Straight along the top and the foot, a round end each side set in by a
+   small step. */
+function plateEdge() {
+  const end = (s) => Array.from({ length: 13 }, (_, k) => {
+    const f = (k / 12 - 0.5) * 2.94;
+    return [s * (7.49 + 2.24 * Math.cos(f)), 2.32 + 2.14 * Math.sin(f)];
+  });
+  return [[-7.58, 0], [7.58, 0], ...end(1), [7.72, 4.62], [7.72, 4.98], [-7.72, 4.98], [-7.72, 4.62], ...end(-1).reverse()];
+}
+
+const FRAMES = [
   // classic: sight lip, bead, a sunk scotia, a rounded top, the outer side
-  [[0, 1.4], [0.5, 2.9], [1.0, 3.5], [1.6, 3.8], [2.2, 3.5], [2.6, 3.1], [3.6, 2.7],
-   [4.8, 2.9], [5.8, 3.8], [6.6, 5.2], [7.3, 6.3], [8.1, 6.8], [8.7, 6.4], [9.0, 5.6], [9.0, 0]],
+  { w: 9, facets: [[0, 1.4], [0.5, 2.9], [1.0, 3.5], [1.6, 3.8], [2.2, 3.5], [2.6, 3.1], [3.6, 2.7],
+    [4.8, 2.9], [5.8, 3.8], [6.6, 5.2], [7.3, 6.3], [8.1, 6.8], [8.7, 6.4], [9.0, 5.6], [9.0, 0]] },
   // antique: a broad cove sweeping up to a flat outer band
-  [[0, 1.2], [0.6, 2.4], [1.2, 2.6], [2.4, 3.0], [3.8, 3.8], [5.0, 4.9], [6.0, 6.0],
-   [6.6, 6.5], [8.4, 6.5], [9.0, 6.0], [9.0, 0]],
-];
+  { w: 9, facets: [[0, 1.2], [0.6, 2.4], [1.2, 2.6], [2.4, 3.0], [3.8, 3.8], [5.0, 4.9], [6.0, 6.0],
+    [6.6, 6.5], [8.4, 6.5], [9.0, 6.0], [9.0, 0]] },
+  OAK_LEAVES,
+].map(rowsOf);
+
+/* A frame's profile as chains of rows, the surface smooth along each chain,
+   every row with the way it faces: (nc, np) out and proud, and the share of
+   the room its neighbours leave it. A facet is two rows that face alike. */
+function rowsOf(f) {
+  const pts = f.facets || f.strips.flat();
+  const facing = (c, p, nc, np) => Object.assign({ nc, np }, horizon(pts, c, p, nc, np));
+  const chains = f.strips
+    ? profile(f.strips, 1).strips.map((s) => s.pts.map(([c, p], k) => ({ c, p, face: facing(c, p, ...s.nrm[k]) })))
+    : pts.slice(1).map(([c1, p1], k) => {
+      const [c0, p0] = pts[k], l = Math.hypot(c1 - c0, p1 - p0) || 1;
+      const face = facing((c0 + c1) / 2, (p0 + p1) / 2, (p0 - p1) / l, (c1 - c0) / l);
+      return [{ c: c0, p: p0, face }, { c: c1, p: p1, face }];
+    });
+  return Object.assign({ chains }, f);
+}
 
 /* The frame's face is the photograph of a real gilt frame (static/img/
-   frame1.webp, frame2.webp — the walk's two frames since the beginning),
-   mapped the way a CSS border-image slices it: each side takes its edge strip
-   of the picture, the corners keep their carving at its own scale, the long
-   runs stretch. The moulding underneath gives it depth and silhouette, and
-   its light comes from a small baked plane of its own (the spotlight's pool
-   where the frame stands), of which bake.js then gives each facet its share:
-   by which way the facet turns and what its neighbours hide from it. */
+   frame1.webp to frame3.webp). The two that any painting may wear are mapped
+   the way a CSS border-image slices them: each side takes its edge strip of
+   the picture, the corners keep their carving at its own scale, the long runs
+   stretch. A painting's own frame is as long as the painting, and every rail
+   of it is there whole. The moulding underneath gives it depth and
+   silhouette, and its light comes from a small baked plane of its own (the
+   spotlight's pool where the frame stands), of which bake.js then gives each
+   row its share: by which way the row faces and what its neighbours hide
+   from it. */
 
 function buildFrame(C, a, n, cw, ch, style) {
   const geo = new Geo();
   geo.tinted = true;
-  const span = {};
-  geo.tintFacet = (side, k, t) => {
-    const [from, to] = span[side + "/" + k];
-    for (let v = from; v < to; v++) { geo.c[3 * v] = t[0]; geo.c[3 * v + 1] = t[1]; geo.c[3 * v + 2] = t[2]; }
+  const { w: F, chains, plate, carved } = FRAMES[style], png = FRAME_PNG[style];
+  // which vertices take the light of one facing, on which side; those of a
+  // carved skin have no `face` in common, each has its own
+  const facets = [];
+  const lit = (side, face, from) => {
+    const last = facets[facets.length - 1];
+    if (last && face && last.side === side && last.face === face) last.to = geo.count;
+    else facets.push({ side, face, from, to: geo.count });
   };
-  const prof = PROFILES[style % PROFILES.length];
-  const png = FRAME_PNG[style % FRAME_PNG.length];
-  const F = FRAME_W;
-  const segN = [];
-  for (let k = 0; k < prof.length - 1; k++) {
-    const dx = prof[k + 1][0] - prof[k][0], dy = prof[k + 1][1] - prof[k][1];
-    const l = Math.hypot(dx, dy) || 1;
-    segN.push([-dy / l, dx / l]);   // (outward, proud) parts of the facet's normal
-  }
   // frame-plane coordinates: from the outer bottom-left corner, along a and up
   const ox = -cw / 2 - F, oy = -ch / 2 - F;
+  const plane = (p) => [(p[0] - C[0]) * a[0] + (p[2] - C[2]) * a[2] - ox, p[1] - C[1] - oy];
   // Per side: its run direction, outward direction, half length (sight),
   // the half extent across, and how its picture strip is read.
   const sides = [
@@ -734,8 +792,12 @@ function buildFrame(C, a, n, cw, ch, style) {
   ];
   // the picture's coordinates (px) for a point `along` the side (from its
   // start, -half-c … half+c, in the side's run direction) at offset c out
-  // from the sight edge
-  const pngXY = (side, along, c) => {
+  // from the sight edge, `p` proud of the wall
+  const sliced = (side, along, c, p, outer) => {
+    // the moulding's outer side has no strip of its own in the picture: it
+    // takes the plain gilding of the cove, read by depth, and keeps clear of
+    // the corners and their carving
+    if (outer) { along *= 0.95 * side.half / (side.half + c); c = F * (0.7 - 0.34 * p / 6); }
     const f = c / F;                                   // 0 at the sight edge, 1 outside
     const run = (lo, hi, span, t0, t1) => {
       // corner zone below -half, stretch zone between, corner zone above
@@ -750,46 +812,113 @@ function buildFrame(C, a, n, cw, ch, style) {
       default: return [png.l - f * png.l, run(png.t, png.H - png.b, 0, png.t, png.b)];
     }
   };
+  const whole = (side, along, c, p, outer) => {
+    const [x, y, w, h] = outer ? png.outer : png.rails[side.key];
+    return [x + (0.5 + along / (2 * (side.half + F))) * w, y + (outer ? 1 - p / chains[chains.length - 1][0].p : c / F) * h];
+  };
+  const pngXY = png.rails ? whole : sliced;
   sides.forEach((s, si) => {
-    for (let k = 0; k < prof.length - 1; k++) {
-      const first = geo.count;
-      const [o0, d0] = prof[k], [o1, d1] = prof[k + 1];
-      const nn = segN[k];
-      const nw = norm(add(mul(s.out, nn[0]), mul(n, nn[1])));
-      const c0 = add(C, mul(s.out, s.perp + o0)), c1 = add(C, mul(s.out, s.perp + o1));
-      // three spans along the side, so the corners map as corners
-      const cuts0 = [-(s.half + o0), -s.half, s.half, s.half + o0];
-      const cuts1 = [-(s.half + o1), -s.half, s.half, s.half + o1];
-      // the moulding's outer side has no strip of its own in the picture: it
-      // takes the plain gilding of the cove, read by depth, and keeps clear of
-      // the corners and their carving
-      const side = Math.abs(o1 - o0) < 1e-6, clear = side ? 0.95 * s.half / (s.half + o1) : 1;
-      const row = (cc, depth, cuts, oc) => cuts.map((al) => {
-        const p = add(add(cc, mul(s.dir, al)), mul(n, depth));
-        const [px, py] = pngXY(s, al * clear, side ? F * (0.7 - 0.34 * depth / 6) : oc);
-        const lu = (p[0] - C[0]) * a[0] + (p[2] - C[2]) * a[2] - ox;
-        const lv = p[1] - C[1] - oy;
-        return geo.v(p, nw, [px / png.W, 1 - py / png.H], [lu, lv]);
+    chains.forEach((chain) => {
+      const outer = Math.abs(chain[1].c - chain[0].c) < 1e-6;
+      const rows = chain.map((r) => {
+        const from = geo.count, at = comb(C, s.out, s.perp + r.c, n, r.p);
+        const nw = norm(add(mul(s.out, r.face.nc), mul(n, r.face.np)));
+        // three spans along the side, so the corners map as corners
+        const ids = [-(s.half + r.c), -s.half, s.half, s.half + r.c].map((al) => {
+          const p = add(at, mul(s.dir, al)), [px, py] = pngXY(s, al, r.c, r.p, outer);
+          return geo.v(p, nw, [px / png.W, 1 - py / png.H], plane(p));
+        });
+        lit(si, r.face, from);
+        return ids;
       });
-      const r0 = row(c0, d0, cuts0, o0), r1 = row(c1, d1, cuts1, o1);
-      for (let j = 0; j < 3; j++) {
-        if (j !== 1 && o0 === 0 && o1 === 0) continue;
-        geo.quad(r0[j], r0[j + 1], r1[j + 1], r1[j]);
+      for (let k = 1; k < rows.length; k++) for (let j = 0; j < 3; j++) {
+        if (j !== 1 && chain[k - 1].c === 0 && chain[k].c === 0) continue;
+        geo.quad(rows[k - 1][j], rows[k - 1][j + 1], rows[k][j + 1], rows[k][j]);
       }
-      span[si + "/" + k] = [first, geo.count];
-    }
+    });
   });
+  if (carved) sides.forEach((s, si) => {
+    const from = geo.count;
+    carving(geo, FRAMES[style], s, { C, n, plane, uv: (al, c) => {
+      const [px, py] = pngXY(s, al, c);
+      return [px / png.W, 1 - py / png.H];
+    } });
+    lit(si, null, from);
+  });
+  if (plate) namePlate(geo, plate, { s: sides[0], C, n, png, plane, lit });
   // its light: a plane the size of the frame, a few centimetres proud
   const O = comb(C, a, ox, UP, oy, n, 4);
   const surf = surface(Object.assign({ mat: "frameLight", U: cw + 2 * F, V: ch + 2 * F, t: 5,
     geo: null, kind: "frame", rho: [0.4, 0.3, 0.15], patch: false },
     planeFns(O, a, UP, n)));
-  const facets = segN.map(([nc, np], k) => {
-    const c = (prof[k][0] + prof[k + 1][0]) / 2, p = (prof[k][1] + prof[k + 1][1]) / 2;
-    return Object.assign({ nc, np }, horizon(prof, c, p, nc, np));
-  });
   return { geo, surf, facets: { geo, n, facets,
-    sides: sides.map((s) => ({ out: s.out, at: add(add(C, mul(s.out, s.perp + F / 2)), mul(n, 5)) })) } };
+    sides: sides.map((s) => ({ out: s.out, dir: s.dir, at: add(add(C, mul(s.out, s.perp + F / 2)), mul(n, 5)) })) } };
+}
+
+/* Carving laid over a rail, a skin of its own: the moulding runs on beneath
+   it, so that a leaf stands clear of the reeds it crosses and its edge dips
+   in among them. */
+const levelAt = (pts, c) => {
+  let k = 1;
+  while (k < pts.length - 1 && pts[k][0] < c) k++;
+  const [c0, p0] = pts[k - 1], [c1, p1] = pts[k];
+  return p0 + (p1 - p0) * Math.max(0, Math.min(1, (c - c0) / ((c1 - c0) || 1)));
+};
+function carving(geo, { w: F, strips, over, carved }, s, { C, n, plane, uv }) {
+  const { step, rows, cols, low, h } = carved[s.key], end = cols - 1, along = 2 * (s.half + F) / end;
+  const under = strips.flat().slice(0, -1);
+  const lie = Array.from({ length: rows }, (_, j) => {
+    const c = F - j * step;
+    return { c, top: (levelAt(over, c - step) + 2 * levelAt(over, c) + levelAt(over, c + step)) / 4, foot: levelAt(under, c) - 0.3 };
+  });
+  // past the mitre a row stops on the diagonal, where the next rail's begins
+  const on = (i, j) => Math.max(j, Math.min(end - j, i));
+  const height = (i, j) => h[j * cols + on(i, j)];
+  const proud = (i, j) => {
+    const q = height(i, j), { top, foot } = lie[j];
+    return q >= 0 ? top + q : top + (foot - top) * q / low;
+  };
+  const slope = (d) => Math.max(-1.2, Math.min(1.2, d));
+  const made = new Map();
+  const vert = (i, j) => {
+    const key = j * cols + on(i, j);
+    if (made.has(key)) return made.get(key);
+    const k = on(i, j), { c } = lie[j], al = -(s.half + F) + k * along;
+    const i0 = Math.max(0, k - 1), i1 = Math.min(end, k + 1), j0 = Math.max(0, j - 1), j1 = Math.min(rows - 1, j + 1);
+    const da = slope((proud(i1, j) - proud(i0, j)) / ((i1 - i0) * along)), dc = slope((proud(k, j0) - proud(k, j1)) / ((j1 - j0) * step));
+    const p = add(comb(C, s.out, s.perp + c, n, proud(k, j)), mul(s.dir, al));
+    const v = geo.v(p, norm(comb(n, s.dir, -da, s.out, -dc)), uv(al, c), plane(p));
+    made.set(key, v);
+    return v;
+  };
+  for (let j = 0; j < rows - 1; j++) for (let i = j; i < end - j; i++) {
+    if (Math.max(height(i, j), height(i + 1, j), height(i, j + 1), height(i + 1, j + 1)) <= low) continue;
+    geo.quad(vert(i, j), vert(i + 1, j), vert(i + 1, j + 1), vert(i, j + 1));
+  }
+}
+
+/* The name plate on a frame's foot rail `s`: a thin flat sheet and its rim. */
+function namePlate(geo, { mid, top, foot, thick, edge, high }, { s, C, n, png, plane, lit }) {
+  const [x0, y0, w, , k] = png.plate;
+  const dc = foot[0] - top[0], dp = foot[1] - top[1], l = Math.hypot(dc, dp), nc = -dp / l, np = dc / l;
+  const at = (u, v, sunk) => comb(C, s.dir, mid + u, s.out, s.perp + top[0] + dc * v / high - nc * sunk, n, top[1] + dp * v / high - np * sunk);
+  const vert = (u, v, sunk, normal) => {
+    const p = at(u, v, sunk);
+    return geo.v(p, normal, [(x0 + w / 2 + u * k) / png.W, 1 - (y0 + (v + 0.05) * k) / png.H], plane(p));
+  };
+  const up = norm(add(mul(s.out, nc), mul(n, np))), down = norm(add(mul(s.out, np), mul(n, -nc)));
+  let from = geo.count;
+  const mid0 = vert(0, high / 2, 0, up), ring = edge.map(([u, v]) => vert(u, v, 0, up));
+  ring.forEach((v, i) => geo.tri(mid0, v, ring[(i + 1) % ring.length]));
+  lit(0, { nc, np, vis: 1 }, from);
+  from = geo.count;
+  edge.forEach(([u, v], i) => {
+    const [u1, v1] = edge[(i + 1) % edge.length], d = Math.hypot(u1 - u, v1 - v) || 1;
+    const out = add(mul(s.dir, (v - v1) / d), mul(down, (u1 - u) / d)).map((q) => -q);
+    const q = [[u, v, 0], [u1, v1, 0], [u1, v1, thick], [u, v, thick]].map((c) => vert(...c, out));
+    geo.quad(...q);
+  });
+  lit(0, { nc: 0.6, np: 0.6, vis: 0.6 }, from);
 }
 
 /* The shade a small thing fixed to a wall throws round itself: hw×hh cm each
@@ -971,7 +1100,7 @@ export function buildRoom(room, opts) {
     const u = (face[0] - w.O[0]) * a[0] + (face[2] - w.O[2]) * a[2];
     const cy = art.cy;
     const C = [face[0], cy, face[2]];
-    const cw = art.cw, ch = art.ch;
+    const cw = art.cw, ch = art.ch, style = FRAMES[art.frame] ? art.frame : 0, fw = FRAMES[style].w;
     // canvas, sunk a little into the frame
     const depth = 1.6;
     const O = comb(C, a, -cw / 2, UP, -ch / 2, n, depth);
@@ -982,22 +1111,22 @@ export function buildRoom(room, opts) {
     // the frame's rails round it: what they shade of it, lamp by lamp, is
     // set by the lip they show it, and they dim its edges a little
     const rails = (off, h, rho) => [
-      { u0: -FRAME_W, u1: cw + FRAME_W, v0: ch + off, v1: ch + FRAME_W, h, rho },
-      { u0: -FRAME_W, u1: cw + FRAME_W, v0: -FRAME_W, v1: -off, h, rho },
-      { u0: -FRAME_W, u1: -off, v0: -FRAME_W, v1: ch + FRAME_W, h, rho },
-      { u0: cw + off, u1: cw + FRAME_W, v0: -FRAME_W, v1: ch + FRAME_W, h, rho },
+      { u0: -fw, u1: cw + fw, v0: ch + off, v1: ch + fw, h, rho },
+      { u0: -fw, u1: cw + fw, v0: -fw, v1: -off, h, rho },
+      { u0: -fw, u1: -off, v0: -fw, v1: ch + fw, h, rho },
+      { u0: cw + off, u1: cw + fw, v0: -fw, v1: ch + fw, h, rho },
     ];
     const cs = surface(Object.assign({ mat: "canvas", U: cw, V: ch, t: Math.max(2, Math.min(5, Math.max(cw, ch) / 40)),
       geo: g, kind: "canvas", art: art, rho: [0.22, 0.2, 0.17], patch: false, boxes: rails(1, 2), near: rails(0.4, 3, 0.25) },
       planeFns(O, a, UP, n)));
     S.push(cs);
     // the frame, and the little baked plane that lights it
-    const fr2 = buildFrame(C, a, n, cw, ch, art.frame || 0);
+    const fr2 = buildFrame(C, a, n, cw, ch, style);
     S.push(fr2.surf);
     out.arts.push({ art, canvas: cs, frame: fr2.geo, frameLight: fr2.surf, facets: fr2.facets, wall: wallSurf[w.id] });
     if (art.label) castShade(plain, w, (art.lx - w.O[0]) * a[0] + (art.lz - w.O[2]) * a[2], art.ly, 11, 7, 0.9, 0.42);
     // the whole framed piece shadows the wall behind it
-    const box = { u0: u - cw / 2 - FRAME_W, u1: u + cw / 2 + FRAME_W, v0: cy - ch / 2 - FRAME_W, v1: cy + ch / 2 + FRAME_W, h: 6.2, rho: 0.12 };
+    const box = { u0: u - cw / 2 - fw, u1: u + cw / 2 + fw, v0: cy - ch / 2 - fw, v1: cy + ch / 2 + fw, h: 6.2, rho: 0.12 };
     wallSurf[w.id].boxes.push(box);
     wallSurf[w.id].near.push(box);
     wallSurf[w.id].hung.push([box.u0, box.u1, box.v0, box.v1]);
@@ -1027,7 +1156,7 @@ export function buildRoom(room, opts) {
     if (s < 1) out.lights.push({ type: "spot", p: lens, d: dir, fall: 1 / (2 * wide * wide),
                                  I: mul(WARM, (1 - s) * E_ART * dist * dist / cosInc) });
     if (s > 0) {
-      const hw = cw / 2 + FRAME_W, hh = ch / 2 + FRAME_W, hm = Math.min(hw, hh);
+      const hw = cw / 2 + fw, hh = ch / 2 + fw, hm = Math.min(hw, hh);
       out.lights.push({ type: "flood", p: lens, d: dir, c: C, wa: a, wn: n, h: dot(sub(lens, C), n),
                         hw, hh, fi: 0.35 * hm, fo: 40 + 0.6 * hm, I: mul(WARM, s * E_ART) });
     }
