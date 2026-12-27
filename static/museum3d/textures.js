@@ -410,31 +410,38 @@ export function placardTexture(lb, wcm, hcm, K) {
   g.fillText(fit(lb.artist || "Unknown artist", fa), pad, y);
   y += 2.0 * K;
   g.fillStyle = "#3a332a";
-  const ft = "italic 400 " + (1.5 * K) + "px Georgia, 'Times New Roman', serif";
-  g.font = ft;
-  // the title may wrap to two lines; the date rides on the last
-  const words = String(lb.title || "Untitled").split(/\s+/);
-  const lines = [];
-  let cur = "";
-  for (const w of words) {
-    const tryS = cur ? cur + " " + w : w;
-    if (g.measureText(tryS).width > maxW && cur) { lines.push(cur); cur = w; }
-    else cur = tryS;
-  }
-  if (cur) lines.push(cur);
-  const shown = lines.slice(0, 2);
-  if (lines.length > 2) shown[1] = fit(shown[1] + " " + lines.slice(2).join(" "), ft);
-  shown.forEach((ln, k) => {
-    g.font = ft;
-    g.fillText(fit(ln, ft), pad, y);
-    if (k === shown.length - 1 && lb.date) {
-      const wv = g.measureText(fit(ln, ft)).width;
-      g.font = "400 " + (1.5 * K) + "px Georgia, 'Times New Roman', serif";
-      const dt = ", " + lb.date;
-      if (wv + g.measureText(dt).width <= maxW) g.fillText(dt, pad + wv, y);
+  const fd = "400 " + (1.5 * K) + "px Georgia, 'Times New Roman', serif";
+  const ft = "italic " + fd;
+  // words over as many lines as they need, two at most: the second is cut short
+  const wrap = (txt, font) => {
+    g.font = font;
+    const lines = [];
+    let cur = "";
+    for (const w of String(txt).split(/\s+/)) {
+      const tryS = cur ? cur + " " + w : w;
+      if (g.measureText(tryS).width > maxW && cur) { lines.push(cur); cur = w; }
+      else cur = tryS;
     }
-    y += 1.85 * K;
+    if (cur) lines.push(cur);
+    const shown = lines.slice(0, 2);
+    if (lines.length > 2) shown[1] = lines.slice(1).join(" ");
+    return shown.map((ln) => fit(ln, font));
+  };
+  // the date follows on the title's last line, or starts one of its own where
+  // it doesn't fit there
+  let wv = 0;
+  wrap(lb.title || "Untitled", ft).forEach((ln, k) => {
+    if (k) y += 1.85 * K;
+    g.fillText(ln, pad, y);
+    wv = g.measureText(ln).width;
   });
+  if (lb.date) {
+    const dt = ", " + lb.date;
+    g.font = fd;
+    if (wv + g.measureText(dt).width <= maxW) g.fillText(dt, pad + wv, y);
+    else wrap(lb.date, fd).forEach((ln) => { y += 1.85 * K; g.fillText(ln, pad, y); });
+  }
+  y += 1.85 * K;
   if (lb.line3) {
     g.fillStyle = "#6d6353";
     const fm = "400 " + (1.2 * K) + "px Helvetica, Arial, sans-serif";
